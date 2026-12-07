@@ -13,12 +13,13 @@ use std::process::Command;
 
 use crate::error::FdebiError;
 
-/// 状态缩写是否表示包处于异常状态
+/// 状态缩写是否表示包处于异常状态。
+/// `${db:Status-Abbrev}` 为 3 字符(desired + status + error):第二字符的
+/// H/F/U/W/t 表示半安装/半配置/未配置/触发器待处理;第三字符 `R`
+/// (reinstreq)同样需要修复(dpkg --audit 会报告,dpkg 拒绝配置)。
 fn abnormal_status(abbrev: &str) -> bool {
-    matches!(
-        abbrev.as_bytes().get(1),
-        Some(b'H' | b'F' | b'U' | b'W' | b't')
-    )
+    let b = abbrev.as_bytes();
+    matches!(b.get(1), Some(b'H' | b'F' | b'U' | b'W' | b't')) || matches!(b.get(2), Some(b'R'))
 }
 
 /// 当前处于异常状态的包(按包名排序,去重)
@@ -57,6 +58,8 @@ mod tests {
         assert!(abnormal_status("iH"));
         assert!(abnormal_status("iW"));
         assert!(abnormal_status("it"));
+        assert!(abnormal_status("iiR"));
+        assert!(abnormal_status("iFR"));
         assert!(!abnormal_status("ii"));
         assert!(!abnormal_status("rc"));
         assert!(!abnormal_status("un"));

@@ -35,6 +35,9 @@ lz4_flex = "0.11"
 lzma-rs = "0.3"
 ruzstd = "0.7"
 
+# 旧式 control.tar.bz2(纯 Rust 后端,避免依赖系统 libbz2)
+bzip2 = { version = "0.5", default-features = false, features = ["libbz2-rs-sys"] }
+
 # D-Bus(纯 Rust 实现,不依赖 libdbus)
 zbus = "5"
 

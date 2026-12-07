@@ -1,10 +1,9 @@
 //! dpkg 前端锁探测:执行特权包管理操作前,等待其他包管理前端占锁结束。
 //!
 //! 互斥本身由 dpkg 维护(前端锁 /var/lib/dpkg/lock-frontend);这里的探测
-//! 只用于等待期间向用户说明卡住的原因,避免一上来就撞锁报错。探测沿用
-//! `ps -e -o comm=` 读取进程名的通行做法,并把持有前端锁的交互式前端一并
-//! 计入:apt-get/apt 升级等用户后台操作是标准的互斥场景,等待而非立即
-//! 失败更符合 Debian 业务流。
+//! 只用于等待期间向用户说明卡住的原因,避免一上来就撞锁报错。优先用
+//! `fcntl(F_GETLK)` 直接读取锁文件状态,僵尸/同名进程不会误判;只有锁文件
+//! 不可读时才回退到 `ps -e -o comm=` 进程名扫描。
 //!
 //! 白名单刻意**不含** `apt-mark`(本工具自身在安装收尾阶段调用,纳入
 //! 即死锁)与 `unattended-upgrades`(非交互前端,撞锁会立即被
@@ -21,8 +20,47 @@ use crate::ui::InstallProgress;
 /// 轮询间隔
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// dpkg 前端锁文件:现代 dpkg/apt 使用 lock-frontend,dpkg 本体使用 lock。
+const FRONTEND_LOCKS: &[&str] = &["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"];
+
+/// 通过 `fcntl(F_GETLK)` 探测真实锁状态,比按进程名猜测可靠:
+/// 僵尸进程、任意用户改名的进程都不会造成误判。
+/// 返回 `Some(held)` 表示探测成功;`None` 表示锁文件都打不开(回退进程名扫描)。
+fn frontend_lock_held() -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let mut probed = false;
+    let mut held = false;
+    for path in FRONTEND_LOCKS {
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        probed = true;
+        // struct flock 在 Linux 上为 (short, short, off_t, off_t, pid_t)
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as libc::c_short;
+        fl.l_whence = libc::SEEK_SET as libc::c_short;
+        fl.l_start = 0;
+        fl.l_len = 0;
+        // F_GETLK 只查询,不需要写权限,只读打开的 fd 即可
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) };
+        if rc == 0 && fl.l_type != libc::F_UNLCK as libc::c_short {
+            held = true;
+        }
+    }
+    probed.then_some(held)
+}
+
 /// 是否有包管理前端正在运行
 pub fn frontend_busy() -> bool {
+    if let Some(held) = frontend_lock_held() {
+        return held;
+    }
+    // 锁文件不可读(权限/非标准布局)时退回进程名扫描;真正的互斥仍由
+    // dpkg 锁保证,这里只影响等待提示。
+    process_scan_busy()
+}
+
+fn process_scan_busy() -> bool {
     let Ok(out) = Command::new("ps").args(["-e", "-o", "comm="]).output() else {
         // ps 不可用时按空闲处理:真正的互斥仍由 dpkg 锁保证
         return false;

@@ -102,7 +102,7 @@ struct IndexTarget {
 }
 
 /// 系统状态快照:已安装库 + 全部仓库候选
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SysState {
     pub native_arch: String,
     pub foreign_arches: Vec<String>,
@@ -185,11 +185,12 @@ impl SysState {
                 .cmp(&b.pkg.key)
                 .then_with(|| cmp_version(&b.pkg.version, &a.pkg.version))
         });
+        let mut touched: Vec<String> = Vec::new();
         for c in cands {
             let key = c.pkg.key.clone();
             let ver = c.pkg.version.clone();
             let trusted = c.repo.as_ref().is_none_or(|r| r.trusted);
-            let list = self.candidates.entry(key).or_default();
+            let list = self.candidates.entry(key.clone()).or_default();
             if let Some(&i) = list
                 .iter()
                 .find(|&&i| self.all_candidates[i].pkg.version == ver)
@@ -206,6 +207,15 @@ impl SysState {
             }
             list.push(self.all_candidates.len());
             self.all_candidates.push(c);
+            touched.push(key);
+        }
+        // 多次调用后仍保持每个 key 的候选全局按版本降序(candidate_version
+        // 依赖该不变量,否则会取到旧版本)
+        let all = &self.all_candidates;
+        for key in touched {
+            if let Some(list) = self.candidates.get_mut(&key) {
+                list.sort_by(|&a, &b| cmp_version(&all[b].pkg.version, &all[a].pkg.version));
+            }
         }
     }
 
@@ -337,9 +347,12 @@ fn parse_conffiles(field: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 解析 /var/lib/dpkg/status → 已安装包列表
+/// 解析 /var/lib/dpkg/status → 已安装包列表。
+/// status 是字节流,历史/第三方包字段可能含非 UTF-8;用 lossy 读取,
+/// 避免单个坏包导致整个系统状态加载失败。
 pub fn load_installed(native_arch: &str) -> Result<Vec<Pkg>, FdebiError> {
-    let text = std::fs::read_to_string(DPKG_STATUS)?;
+    let raw = std::fs::read(DPKG_STATUS)?;
+    let text = String::from_utf8_lossy(&raw);
     let mut out = Vec::new();
     for para in parse_control(&text) {
         // Status: install ok installed(排除 config-files/purge 残留)
@@ -354,15 +367,18 @@ pub fn load_installed(native_arch: &str) -> Result<Vec<Pkg>, FdebiError> {
     Ok(out)
 }
 
-/// dpkg Status 字段是否表示"已安装"(install|hold ok installed)
+/// dpkg Status 字段是否表示"已安装"。
+/// `triggers-pending` / `triggers-awaited` 仍是已配置、仅触发器待处理,
+/// 依赖/保护约束必须把它们当作已安装;`deinstall/purge ok installed`
+/// 在真正移除前也仍存在。第三词是包状态,第二词 `ok` 表示无错误。
 fn status_installed(status: &str) -> bool {
     let mut words = status.split_whitespace();
     matches!(
         (words.next(), words.next(), words.next()),
         (
-            Some("install") | Some("hold"),
+            Some("install" | "hold" | "deinstall" | "purge"),
             Some("ok"),
-            Some("installed")
+            Some("installed" | "triggers-pending" | "triggers-awaited")
         )
     )
 }
@@ -414,12 +430,24 @@ fn indextargets(apt_opts: &[String]) -> Result<Vec<IndexTarget>, FdebiError> {
 /// 列表文件名 → 来源匹配:apt 以 "站点_路径(/→_)" 命名 lists 文件,
 /// 用目标 URI 做同款变换后按后缀匹配(端口 ':' 的 %3a 编码两种形态都尝试)
 fn target_for_lists_file(targets: &[IndexTarget], lists_name: &str) -> Option<Repo> {
+    // KeepCompressed 时实际文件可能带 .lz4/.xz/.zst/.gz,而 indextargets
+    // 的 URI 不带压缩后缀;两侧都去掉后缀再匹配,避免回退为空 Repo。
+    fn strip_compression(name: &str) -> &str {
+        for ext in [".lz4", ".xz", ".zst", ".gz"] {
+            if let Some(stripped) = name.strip_suffix(ext) {
+                return stripped;
+            }
+        }
+        name
+    }
+    let name = strip_compression(lists_name);
     for t in targets {
         let rest = t.uri.split("://").nth(1).unwrap_or(&t.uri);
-        let key = rest.replace('/', "_");
-        if lists_name.ends_with(&key)
-            || lists_name.ends_with(&key.replace(':', "%3a"))
-            || lists_name.ends_with(&key.replace("%3a", ":"))
+        let underscored = rest.replace('/', "_");
+        let key = strip_compression(&underscored);
+        if name.ends_with(key)
+            || name.ends_with(&key.replace(':', "%3a"))
+            || name.ends_with(&key.replace("%3a", ":"))
         {
             return Some(t.repo.clone());
         }
@@ -454,9 +482,43 @@ fn parse_packages_file(
     Ok(())
 }
 
+/// 索引文件上限:正常 Packages 索引远小于此;防止被 `Dir::State::lists`
+/// 指向超大文件/特殊文件时耗尽 root 守护进程内存。
+const MAX_INDEX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 安全读取索引文件:拒绝符号链接/FIFO/设备,限制大小。
+/// `apt_opts` 可由免授权分析接口传入,lists 目录因此不可信。
+fn read_index_bytes(path: &Path) -> Result<Vec<u8>, FdebiError> {
+    let err = |e: String| FdebiError::ListDecompress(path.display().to_string(), e);
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // O_NOFOLLOW 挡住 /dev/zero 之类的符号链接;O_NONBLOCK 让 FIFO
+        // 的 open 立即返回,再由 fstat 拒绝
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| err(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| err(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(err("not a regular file".into()));
+    }
+    if meta.len() > MAX_INDEX_BYTES {
+        return Err(err("index file too large".into()));
+    }
+    // 预分配不跟随声明大小,避免仅凭元数据就占用上 GiB
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(8 * 1024 * 1024));
+    file.take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| err(e.to_string()))?;
+    if buf.len() as u64 > MAX_INDEX_BYTES {
+        return Err(err("index file too large".into()));
+    }
+    Ok(buf)
+}
+
 /// 按扩展名/魔数解压索引文件为文本(lz4/xz/zstd/gz/无压缩)
 fn decompress_to_string(path: &Path) -> Result<String, FdebiError> {
-    let raw = std::fs::read(path)?;
+    let raw = read_index_bytes(path)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let decomp_err = |e: String| FdebiError::ListDecompress(path.display().to_string(), e);
     let bytes: Vec<u8> = if name.ends_with(".lz4") {
@@ -788,6 +850,31 @@ mod tests {
         let first = &st.all_candidates[list[0]];
         assert_eq!(first.pkg.version, "1.0");
         assert!(first.repo.as_ref().unwrap().trusted);
+    }
+
+    /// 多次 add_candidates 后仍保持全局按版本降序
+    #[test]
+    fn add_candidates_keeps_global_version_order() {
+        let mut st = SysState::default();
+        let mk = |ver: &str| Candidate {
+            pkg: Pkg {
+                key: "jq".into(),
+                name: "jq".into(),
+                arch: "all".into(),
+                version: ver.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        st.add_candidates(vec![mk("1.0")]);
+        st.add_candidates(vec![mk("2.0")]);
+        let list = &st.candidates["jq"];
+        let vers: Vec<&str> = list
+            .iter()
+            .map(|&i| st.all_candidates[i].pkg.version.as_str())
+            .collect();
+        assert_eq!(vers, vec!["2.0", "1.0"]);
+        assert_eq!(st.candidate_version("jq"), Some("2.0"));
     }
 
     /// 仓库版本提示:候选按版本降序,取最高非本地候选;无候选返回 None

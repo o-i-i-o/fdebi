@@ -9,9 +9,39 @@
 //! 2. 磁盘内容 ≠ 新包携带内容(内容一致时静默替换,无提示);
 //! 3. 磁盘内容 ≠ status 记录的装包时 md5(未修改时 dpkg 静默升级)。
 
+use std::io::Read;
+use std::path::{Component, Path};
+
 use crate::debfile::DebFile;
 use crate::sysstate::SysState;
 use md5::{Digest, Md5};
+
+/// 读取磁盘上的 conffile:只接受绝对路径、无 `..`、普通文件;
+/// 拒绝符号链接/FIFO/设备并限制大小,避免免授权分析被拖入
+/// 任意路径读取或 OOM(conffiles 内容来自不可信 deb)。
+fn read_conffile_disk(path: &str) -> Option<Vec<u8>> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    let p = Path::new(path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX {
+        return None;
+    }
+    Some(buf)
+}
 
 /// 一个需要用户决策的 conffile 冲突
 #[derive(Debug, Clone)]
@@ -20,7 +50,10 @@ pub struct ConffileConflict {
     pub path: String,
 }
 
-/// 预检 deb 的 conffile 冲突(包未安装时不产生冲突)
+/// 预检 deb 的 conffile 冲突。
+///
+/// 包未安装时同样检查:全新安装/升级新增的 conffile 若在磁盘上已存在
+/// 且与包内容不同,dpkg 仍会提示,而无 tty 下会因 EOF 失败。
 pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
     let pkg = deb.field_trimmed("Package").unwrap_or("").to_string();
     if pkg.is_empty() {
@@ -32,10 +65,9 @@ pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
     } else {
         format!("{pkg}:{arch}")
     };
-    // 精确按 key 查找,避免多架构系统上裸名索引指向另一架构的已装包
-    let Some(installed) = sys.installed.iter().find(|p| p.key == key) else {
-        return Vec::new();
-    };
+    // 精确按 key 查找,避免多架构系统上裸名索引指向另一架构的已装包。
+    // 未安装时 installed 为 None,recorded 随之为 None。
+    let installed = sys.installed.iter().find(|p| p.key == key);
 
     let Ok(shipped) = deb.conffiles() else {
         return Vec::new();
@@ -43,14 +75,13 @@ pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
     let mut out = Vec::new();
     for path in shipped {
         let member = path.trim_start_matches('/');
-        let Ok(content) = deb.data_content(member) else {
+        // 包未携带该成员:dpkg 会忽略此 conffile 声明,不预检
+        let Some(content) = deb.data_content(member).ok().flatten() else {
             continue;
         };
-        let disk = std::fs::read(&path).ok();
+        let disk = read_conffile_disk(&path);
         let recorded = installed
-            .conffiles
-            .iter()
-            .find(|(p, _)| p == &path)
+            .and_then(|p| p.conffiles.iter().find(|(q, _)| q == &path))
             .map(|(_, h)| h.as_str());
         if is_conflict(disk.as_deref(), &content, recorded) {
             out.push(ConffileConflict {
@@ -63,7 +94,9 @@ pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
 }
 
 /// 单文件冲突判定(纯函数):
-/// 磁盘文件不存在、或与新包内容一致、或与装包时记录一致(用户未改)→ 无冲突
+/// 磁盘文件不存在、或与新包内容一致、或与装包时记录一致(用户未改)→ 无冲突。
+/// 未登记(全新安装、升级新增 conffile)且磁盘内容与包不同 → 冲突:
+/// dpkg 在这种情况下仍会提示,无 tty 会 EOF 失败,必须提前让用户决策。
 fn is_conflict(disk: Option<&[u8]>, shipped: &[u8], recorded_md5: Option<&str>) -> bool {
     let Some(disk) = disk else {
         return false;
@@ -74,7 +107,7 @@ fn is_conflict(disk: Option<&[u8]>, shipped: &[u8], recorded_md5: Option<&str>) 
     }
     match recorded_md5 {
         Some(h) => h != disk_md5,
-        None => false,
+        None => true,
     }
 }
 
@@ -104,8 +137,18 @@ mod tests {
         ));
         // 本地修改过且与新包不同:冲突
         assert!(is_conflict(Some(b"my config\n"), shipped, Some(&recorded)));
-        // 未登记的 conffile(新包新增):按无提示处理
-        assert!(!is_conflict(Some(b"my config\n"), shipped, None));
+        // 未登记的 conffile(新装/升级新增)且磁盘内容不同:dpkg 仍会提示,
+        // 无 tty 下会 EOF 失败,必须报冲突
+        assert!(is_conflict(Some(b"my config\n"), shipped, None));
+    }
+
+    #[test]
+    fn conffile_path_validation_rejects_unsafe_paths() {
+        // 相对路径与包含 .. 的路径一律不读取
+        assert!(read_conffile_disk("etc/passwd").is_none());
+        assert!(read_conffile_disk("../../etc/shadow").is_none());
+        // 不存在的绝对路径 → None(不是错误)
+        assert!(read_conffile_disk("/nonexistent/fdebi-conffile-test").is_none());
     }
 
     #[test]

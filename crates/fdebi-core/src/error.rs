@@ -25,6 +25,8 @@ pub enum FdebiError {
     Download(String, String),
     /// 求解/下载期间文件被替换或删除(TOCTOU):路径
     FileChanged(PathBuf),
+    /// 包名不符合 Debian 格式(拒绝选项注入)
+    InvalidPackageName(String),
     /// 用户请求取消
     Cancelled,
 }
@@ -65,6 +67,7 @@ impl fmt::Display for FdebiError {
                 "package file {0} changed or disappeared before installation",
                 &[&path.display().to_string()],
             ),
+            Self::InvalidPackageName(name) => tf("invalid package name: {0}", &[name]),
             Self::Cancelled => gettext("operation cancelled"),
         };
         f.write_str(&msg)

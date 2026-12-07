@@ -20,6 +20,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
+use sha2::{Digest, Sha256};
 use varisat::{ExtendFormula, Lit, Solver};
 
 use crate::batch::{self, LocalMeta};
@@ -434,8 +435,29 @@ fn relation_covers(dep_name: &str, pkg: &Pkg, native_arch: &str) -> bool {
     pkg.name == base_name(dep_name) && relation_arch_matches(dep_name, pkg, native_arch)
 }
 
+/// Conflicts/Breaks 关系是否命中包:真实名或虚拟 Provides 均可,含版本约束
+/// (与依赖不同,虚拟名不要求版本化提供才能命中)。
+fn conflict_hits(c: &Dep, pkg: &Pkg, native_arch: &str) -> bool {
+    let ver_ok = |v: &str| c.ver.is_empty() || ver_matches(v, &c.oper, &c.ver);
+    if relation_covers(&c.name, pkg, native_arch) && ver_ok(&pkg.version) {
+        return true;
+    }
+    if !relation_arch_matches(&c.name, pkg, native_arch) {
+        return false;
+    }
+    let base = base_name(&c.name);
+    pkg.provides.iter().any(|(n, pv)| {
+        n == base
+            && (c.ver.is_empty()
+                || c.oper.is_empty()
+                || pv
+                    .as_ref()
+                    .is_some_and(|pv| ver_matches(pv, &c.oper, &c.ver)))
+    })
+}
+
 /// dpkg 关系操作符版本匹配("<"/">" 为 "<<"(">>") 的旧写法)
-fn ver_matches(v: &str, oper: &str, w: &str) -> bool {
+pub(crate) fn ver_matches(v: &str, oper: &str, w: &str) -> bool {
     if oper.is_empty() || w.is_empty() {
         return true;
     }
@@ -503,15 +525,17 @@ pub fn reverse_dependents(sys: &SysState, removed: &[String]) -> Vec<ReverseDepe
         .filter(|p| !removed_keys.contains(p.key.as_str()))
         .collect();
     let native = sys.native_arch.as_str();
-    let satisfied = |group: &[Dep], pool: &[&Pkg]| {
-        group
-            .iter()
-            .any(|d| pool.iter().any(|p| pkg_satisfies(p, d, &p.arch, native)))
+    // 架构判定必须用“依赖方”的架构,而不是满足者的架构
+    let satisfied = |group: &[Dep], pool: &[&Pkg], depender_arch: &str| {
+        group.iter().any(|d| {
+            pool.iter()
+                .any(|p| pkg_satisfies(p, d, depender_arch, native))
+        })
     };
     let mut out: Vec<ReverseDepend> = Vec::new();
     for pkg in &remaining {
         for group in pkg.depends.iter().chain(pkg.pre_depends.iter()) {
-            if satisfied(group, &remaining) {
+            if satisfied(group, &remaining, &pkg.arch) {
                 continue;
             }
             // 移除前该组只由待卸载包满足 → 本次卸载会把它变成未满足
@@ -541,90 +565,116 @@ pub fn reverse_dependents(sys: &SysState, removed: &[String]) -> Vec<ReverseDepe
     out
 }
 
+/// 检测安装本地包是否会让已装依赖方因“虚拟包提供者消失”而损坏。
 ///
-/// 只在求解结果确实要卸载某个真实已装包时触发:若该包的某个依赖组在
-/// 安装前只由旧版本的 Provides 满足,而新本地 deb 不再提供、其余保留的
-/// 已装包也提供不了,这次卸载就不是用户预期的冲突解决,而是新版本静默
-/// 破坏反向依赖(dpkg 会把依赖方停在未配置状态)。返回 (依赖方, 虚拟名)。
+/// 触发条件:某个已装包(依赖方)的 Depends/Pre-Depends 组引用了某个虚拟名,
+/// 该虚拟名在安装前由本地包的旧版本或本次将为冲突而移除的包提供,而安装后
+/// 不再由本地新版本、计划新装的包或保留的已装包提供。此时依赖方会被 dpkg
+/// 停在未配置状态(或被求解器纳入卸载),属于用户未预期的静默破坏。
+///
+/// 返回 (依赖方, 虚拟名)。显式 Conflicts/Breaks 命中的依赖方不报告
+/// (用户已确认该冲突)。
 fn lost_provides_breakage(sys: &SysState, local: &Pkg, changes: &Changes) -> Vec<(String, String)> {
-    let Some(old) = sys.installed.iter().find(|p| p.key == local.key) else {
-        return Vec::new();
-    };
-    let new_provides: HashSet<&str> = local.provides.iter().map(|(n, _)| n.as_str()).collect();
-    let lost: Vec<&str> = old
-        .provides
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .filter(|n| !new_provides.contains(n))
-        .collect();
-    if lost.is_empty() {
-        return Vec::new();
-    }
-
+    let native = sys.native_arch.as_str();
     let removed: HashSet<&str> = changes.remove.iter().map(String::as_str).collect();
+    // 本次将升级/重装的包:其旧已装版本即将被替换,不能当作“仍保留的
+    // 提供者”(新版本由 planned 代表)。
+    let installing: HashSet<&str> = changes.install.iter().map(String::as_str).collect();
     let remaining: Vec<&Pkg> = sys
         .installed
         .iter()
-        .filter(|p| p.key != old.key && !removed.contains(p.key.as_str()))
+        .filter(|p| {
+            p.key != local.key
+                && !removed.contains(p.key.as_str())
+                && !installing.contains(p.key.as_str())
+        })
         .collect();
-    // 本次求解计划新装的仓库候选(可能补上丢失的虚拟包)
+    // 本次求解计划新装的仓库候选。按 install_details 的 new_version 定位
+    // 实际选中的版本,不能用该 key 的全部候选版本。
+    let selected: HashMap<&str, &str> = changes
+        .install_details
+        .iter()
+        .map(|d| (d.name.as_str(), d.new_version.as_str()))
+        .collect();
     let planned: Vec<&Pkg> = changes
         .install
         .iter()
         .filter(|k| *k != &local.key)
-        .flat_map(|k| sys.candidates.get(k).into_iter().flatten())
-        .map(|&i| &sys.all_candidates[i].pkg)
+        .filter_map(|k| {
+            let list = sys.candidates.get(k)?;
+            let want = selected.get(k.as_str());
+            list.iter()
+                .map(|&i| &sys.all_candidates[i].pkg)
+                .find(|p| want.is_none_or(|w| p.version == *w))
+        })
         .collect();
-    let mut out: Vec<(String, String)> = Vec::new();
+    // 安装后仍存在的提供者
+    let after: Vec<&Pkg> = std::iter::once(local)
+        .chain(planned.iter().copied())
+        .chain(remaining.iter().copied())
+        .collect();
+
+    // 可能消失的提供者:本地包旧版本 + 本次所有被移除包(含冲突移除)。
+    let mut former: Vec<&Pkg> = Vec::new();
+    if let Some(old) = sys.installed.iter().find(|p| p.key == local.key) {
+        former.push(old);
+    }
     for key in &changes.remove {
         if key == &local.key {
             continue;
         }
-        let Some(dep_pkg) = sys.installed.iter().find(|p| &p.key == key) else {
+        if let Some(p) = sys.installed.iter().find(|p| &p.key == key) {
+            former.push(p);
+        }
+    }
+    // 这些旧提供者提供的虚拟名(名字层面;版本变化由下面的 pkg_satisfies 判断)
+    let lost_names: HashSet<&str> = former
+        .iter()
+        .flat_map(|p| p.provides.iter().map(|(n, _)| n.as_str()))
+        .collect();
+    if lost_names.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    for dep_pkg in &sys.installed {
+        // 本地包自身旧版本由新版本代表,不作为依赖方检查
+        if dep_pkg.key == local.key {
             continue;
-        };
-        // 新包声明了 Conflicts/Breaks 的卸载是用户预期的冲突解决,
-        // 不应误报成 provides 丢失
+        }
+        // 显式 Conflicts/Breaks 命中的依赖方是用户确认的冲突解决,不报告
         let explicitly_removed = local
             .conflicts
             .iter()
             .chain(local.breaks.iter())
             .flatten()
-            .any(|c| {
-                relation_covers(&c.name, dep_pkg, &sys.native_arch)
-                    && (c.ver.is_empty() || ver_matches(&dep_pkg.version, &c.oper, &c.ver))
-            });
+            .any(|c| conflict_hits(c, dep_pkg, native));
         if explicitly_removed {
             continue;
         }
         for group in dep_pkg.depends.iter().chain(dep_pkg.pre_depends.iter()) {
-            // 组里是否引用了丢失的虚拟名(只报这条线索,避免无关卸载误报)
+            // 组里是否引用了旧提供者给出的虚拟名
             let Some(lost_name) = group
                 .iter()
                 .map(|d| base_name(&d.name))
-                .find(|n| lost.contains(n))
+                .find(|n| lost_names.contains(n))
             else {
                 continue;
             };
-            // 安装前该组必须只由旧包满足;若还有别的已装包满足,卸载与
-            // provides 丢失无关(冲突解决等),交给求解器正常处理。
-            let solely_old = group.iter().all(|d| {
-                !sys.installed.iter().any(|p| {
-                    p.key != old.key && pkg_satisfies(p, d, &dep_pkg.arch, &sys.native_arch)
-                })
+            // 安装前该组必须确实被满足;系统本来就未满足的依赖不报告
+            let satisfied_before = group.iter().any(|d| {
+                sys.installed
+                    .iter()
+                    .any(|p| pkg_satisfies(p, d, &dep_pkg.arch, native))
             });
-            if !solely_old {
+            if !satisfied_before {
                 continue;
             }
             // 安装后能否由新 deb、计划新装的包或保留的已装包满足
             let still_satisfied = group.iter().any(|d| {
-                pkg_satisfies(local, d, &dep_pkg.arch, &sys.native_arch)
-                    || planned
-                        .iter()
-                        .any(|p| pkg_satisfies(p, d, &dep_pkg.arch, &sys.native_arch))
-                    || remaining
-                        .iter()
-                        .any(|p| pkg_satisfies(p, d, &dep_pkg.arch, &sys.native_arch))
+                after
+                    .iter()
+                    .any(|p| pkg_satisfies(p, d, &dep_pkg.arch, native))
             });
             if !still_satisfied {
                 out.push((dep_pkg.key.clone(), lost_name.to_string()));
@@ -653,17 +703,21 @@ pub fn resolve_with_installed(
 ) -> Result<Verdict, FdebiError> {
     let name = deb.field_trimmed("Package").unwrap_or("").to_string();
     let version = deb.field_trimmed("Version").unwrap_or("").to_string();
-    let arch = deb
-        .field_trimmed("Architecture")
-        .unwrap_or("all")
-        .to_string();
+    let arch = deb.field_trimmed("Architecture").unwrap_or("").to_string();
 
-    // control 缺少 Package/Version 时不能进入求解:local_candidate 需要
-    // 这些字段,旧实现在这里 expect 会 panic(守护进程处理用户文件时是
-    // 可达路径)。dpkg 同样拒绝这种包。
-    if name.is_empty() || version.is_empty() {
+    // control 缺少 Package/Version/Architecture 时不能进入求解:dpkg 同样
+    // 拒绝这种包;旧实现把空架构默认成 all,会给出与 dpkg 不符的结论。
+    if name.is_empty() || version.is_empty() || arch.is_empty() {
         return Ok(Verdict::Uninstallable(gettext(
-            "Invalid package: missing Package or Version field",
+            "Invalid package: missing Package, Version or Architecture field",
+        )));
+    }
+    // 版本号语法按 dpkg parseversion 规则校验:非法版本 dpkg 会拒绝安装,
+    // 不能把 `1.0-`/`x:1.0` 之类静默当作可比较版本给出结论。
+    if !crate::version::version_is_valid(&version) {
+        return Ok(Verdict::Uninstallable(tf(
+            "Invalid package: invalid version '{0}'",
+            &[&version],
         )));
     }
 
@@ -717,6 +771,7 @@ pub fn resolve_batch(sys: &SysState, debs: &[&DebFile]) -> Vec<Result<Verdict, F
         .iter()
         .map(|deb| LocalMeta {
             name: deb.field_trimmed("Package").unwrap_or(""),
+            version: deb.field_trimmed("Version").unwrap_or(""),
             depends: deb.field_trimmed("Depends").unwrap_or(""),
             pre_depends: deb.field_trimmed("Pre-Depends").unwrap_or(""),
             provides: deb.field_trimmed("Provides").unwrap_or(""),
@@ -724,15 +779,48 @@ pub fn resolve_batch(sys: &SysState, debs: &[&DebFile]) -> Vec<Result<Verdict, F
         .collect();
     let order = batch::order_by_dependencies(&metas);
 
+    // 批内模拟状态:前序包的 install/remove 必须反映到后续求解中,
+    // 否则会按“系统仍保持原样”给出与实际逐包安装不符的结论。
+    let mut sim = sys.clone();
     let mut results: Vec<Option<Result<Verdict, FdebiError>>> = debs.iter().map(|_| None).collect();
     let mut extra: Vec<Pkg> = Vec::new();
     for &i in &order {
-        let verdict = resolve_with_installed(sys, debs[i], &extra);
-        if let Ok(Verdict::Installable(_)) = &verdict {
+        let verdict = resolve_with_installed(&sim, debs[i], &extra);
+        if let Ok(Verdict::Installable(r)) = &verdict {
             let pkg = local_candidate(debs[i], &sys.native_arch).pkg;
             // 批内同键包只保留最后一个(安装顺序上的后续版本覆盖前序版本)
             extra.retain(|p| p.key != pkg.key);
-            extra.push(pkg);
+            extra.push(pkg.clone());
+
+            // 先应用 remove,再加入本次新装/升级的仓库依赖版本
+            sim.installed
+                .retain(|p| !r.changes.remove.iter().any(|k| k == &p.key));
+            for detail in &r.changes.install_details {
+                if detail.name == pkg.key {
+                    continue; // 本地包由 extra 强制保持,不进入模拟已装
+                }
+                let Some(cands) = sim.candidates.get(&detail.name) else {
+                    continue;
+                };
+                let Some(&ci) = cands
+                    .iter()
+                    .find(|&&ci| sim.all_candidates[ci].pkg.version == detail.new_version)
+                else {
+                    continue;
+                };
+                let installed_pkg = sim.all_candidates[ci].pkg.clone();
+                sim.installed.retain(|p| p.key != installed_pkg.key);
+                sim.installed.push(installed_pkg);
+            }
+            sim.installed.sort_by(|a, b| a.key.cmp(&b.key));
+            sim.index.clear();
+            for (idx, p) in sim.installed.iter().enumerate() {
+                sim.index.entry(p.key.clone()).or_insert(idx);
+                sim.index
+                    .entry(format!("{}:{}", p.name, p.arch))
+                    .or_insert(idx);
+                sim.index.entry(p.name.clone()).or_insert(idx);
+            }
         }
         results[i] = Some(verdict);
     }
@@ -772,6 +860,23 @@ fn extract_needed(enc: &Encoding<'_>, model: &HashSet<usize>) -> BTreeSet<usize>
     let mut needed: BTreeSet<usize> = (0..enc.n_installed).filter(|i| model.contains(i)).collect();
     if enc.local.is_some() {
         needed.insert(enc.n_installed + enc.n_cands);
+    }
+    // Essential/Protected 保护子句是“同键任一单元”:若旧单元在模型中为假
+    // (被冲突迫使升级),必须把模型中为真的同键候选加入必要集,否则
+    // extract_needed 会丢掉升级候选,dpkg 执行时变成卸载 Essential。
+    for pkg in &enc.installed {
+        if !(pkg.essential || pkg.protected) {
+            continue;
+        }
+        let Some(units) = enc.groups.get(pkg.key.as_str()) else {
+            continue;
+        };
+        if units.iter().any(|&u| needed.contains(&enc.unit_idx(u))) {
+            continue;
+        }
+        if let Some(&u) = units.iter().find(|&&u| model.contains(&enc.unit_idx(u))) {
+            needed.insert(enc.unit_idx(u));
+        }
     }
     let mut queue: Vec<usize> = needed.iter().copied().collect();
     // 复用 satisfier 缓冲:每个依赖组只查一次,避免 satisfiers() 的重复分配。
@@ -937,6 +1042,39 @@ fn encode_and_solve_with_extra(
         }
     }
 
+    // Multi-Arch 共装约束:AMO 只按 key 分组,native 裸名与外部架构
+    // name:arch 属于不同 key。同名异架构仅在双方 Multi-Arch: same 且
+    // 版本相同时允许共存;Architecture: all 不能与同名架构特定包共存。
+    let mut base_groups: HashMap<&str, Vec<&str>> = HashMap::new();
+    for key in enc.groups.keys() {
+        base_groups.entry(base_name(key)).or_default().push(*key);
+    }
+    for keys in base_groups.values() {
+        if keys.len() < 2 {
+            continue;
+        }
+        for a in 0..keys.len() {
+            for b in a + 1..keys.len() {
+                for &ua in &enc.groups[keys[a]] {
+                    for &ub in &enc.groups[keys[b]] {
+                        let (pa, pb) = (enc.meta(ua), enc.meta(ub));
+                        let coinstallable = pa.multi_arch == "same"
+                            && pb.multi_arch == "same"
+                            && pa.version == pb.version
+                            && pa.arch != "all"
+                            && pb.arch != "all";
+                        if !coinstallable {
+                            lits.clear();
+                            lits.push(enc.nlit_of(ua));
+                            lits.push(enc.nlit_of(ub));
+                            add_clause(&mut solver, &mut lits);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 依赖子句(含 Pre-Depends,配置顺序由 dpkg 保证)。
     // 惰性编码(CEGAR):仅已装单元与本地 deb 全量编码 —— keep-all 假设下
     // 已装恒真、本地必选,子句必然起作用;仓库候选(数万单元)的依赖子句
@@ -955,7 +1093,19 @@ fn encode_and_solve_with_extra(
     // 收敛轮数与索引规模同阶(实测 1500+ 轮求解、千万次 satisfiers 查找)。
     // 合法方案中的候选必然落在「已装单元 ∪ 本地 deb」的依赖闭包内,
     // 闭包外候选直接 ¬u 封死:不排除任何可行解,只缩小搜索空间。
-    let reachable = enc.reachable_closure((0..enc.n_installed).chain(std::iter::once(local_idx)));
+    let mut reach_seeds: Vec<usize> = (0..enc.n_installed).collect();
+    reach_seeds.push(local_idx);
+    // Essential/Protected 的保护子句是“同键任一单元”:可能需要一个仅因
+    // 替换被冲突的 Essential 包才需要的候选(如 core 2.0)。它不在依赖
+    // 闭包内,必须作为种子,否则会被 ¬u 封死导致误报 Uninstallable。
+    for pkg in &enc.installed {
+        if (pkg.essential || pkg.protected)
+            && let Some(units) = enc.groups.get(pkg.key.as_str())
+        {
+            reach_seeds.extend(units.iter().map(|&u| enc.unit_idx(u)));
+        }
+    }
+    let reachable = enc.reachable_closure(reach_seeds);
     let mut reachable_flag = vec![false; n_units];
     for &idx in &reachable {
         reachable_flag[idx] = true;
@@ -1217,16 +1367,20 @@ fn encode_and_solve_with_extra(
             if !repo.trusted {
                 changes.unauthenticated.push(cand_ref.pkg.key.clone());
             }
-            let fname = cand_ref
-                .repo_filename
-                .rsplit('/')
-                .next()
-                .unwrap_or("package.deb");
+            // 缓存键用 sha256(无校验和时用 URL 摘要),不能用仓库文件名
+            // basename:不同仓库/套件下同名 deb 会互相覆盖。
+            let cache_name = if !cand_ref.sha256.is_empty() {
+                format!("{}.deb", cand_ref.sha256)
+            } else {
+                let mut h = Sha256::new();
+                h.update(url.as_bytes());
+                format!("{:x}.deb", h.finalize())
+            };
             downloads.push(DownloadSpec {
                 name: cand_ref.pkg.key.clone(),
                 version: cand_ref.pkg.version.clone(),
                 url,
-                dest: PathBuf::from(crate::download::CACHE_DIR).join(fname),
+                dest: PathBuf::from(crate::download::CACHE_DIR).join(cache_name),
                 sha256: cand_ref.sha256.clone(),
                 size: cand_ref.size,
                 trusted: repo.trusted,
@@ -1449,6 +1603,21 @@ mod tests {
         assert_uninstallable(encode_and_solve(&st, &l));
     }
 
+    /// 冲突迫使升级 Essential 包时,同键新候选不能被可达性剪枝封死
+    /// (保护子句需要它,而它不在依赖闭包内)
+    #[test]
+    fn essential_upgrade_candidate_is_reachable() {
+        let mut st = sys_with(vec![Pkg {
+            essential: true,
+            ..pkg("core", "1.0")
+        }]);
+        st.add_candidates(vec![cand("core", "2.0", true)]);
+        let mut l = local("myapp", "1.0");
+        l.pkg.conflicts = dep("core", "<<", "2.0");
+        let r = verdict_ok(encode_and_solve(&st, &l));
+        assert!(r.changes.install.contains(&"core".to_string()));
+    }
+
     /// 已装包 Breaks 版本命中的仓库直连候选:此前该对未编码,keep-all
     /// 快路径误判"可安装",违规延迟到 dpkg 解包阶段才暴露。编码后的
     /// 语义与 Conflicts 一致 —— 冲突方需在事务中先被卸载/保护则不可安装。
@@ -1659,6 +1828,39 @@ mod tests {
         let r = verdict_ok(encode_and_solve(&st, &local("editor", "2.0")));
         assert!(r.changes.remove.is_empty());
         assert!(!r.changes.install.contains(&"plugin".to_string()));
+    }
+
+    /// 本地新包通过 Conflicts 移除“另一个”已装提供者时,其虚拟名丢失同样
+    /// 会破坏依赖方(旧实现只检查与本地包同键的旧版本,old=None 直接返回)
+    #[test]
+    fn conflict_removed_provider_breaks_dependent() {
+        let mut provider = pkg("polyglot", "1.0");
+        provider.provides = vec![("virtual-web".into(), None)];
+        let mut user = pkg("browser-user", "1.0");
+        user.depends = dep("virtual-web", "", "");
+        let st = sys_with(vec![provider, user]);
+        let mut l = local("rival", "1.0");
+        l.pkg.conflicts = dep("polyglot", "", "");
+        let msg = assert_uninstallable(encode_and_solve(&st, &l));
+        assert!(msg.contains("browser-user"), "{msg}");
+        assert!(msg.contains("virtual-web"), "{msg}");
+    }
+
+    /// 冲突移除一个提供者但仍有其他提供者:依赖方保留,正常安装
+    #[test]
+    fn conflict_removed_provider_ok_when_other_provider_remains() {
+        let mut provider = pkg("polyglot", "1.0");
+        provider.provides = vec![("virtual-web".into(), None)];
+        let mut alt = pkg("webserver", "1.0");
+        alt.provides = vec![("virtual-web".into(), None)];
+        let mut user = pkg("browser-user", "1.0");
+        user.depends = dep("virtual-web", "", "");
+        let st = sys_with(vec![provider, alt, user]);
+        let mut l = local("rival", "1.0");
+        l.pkg.conflicts = dep("polyglot", "", "");
+        let r = verdict_ok(encode_and_solve(&st, &l));
+        assert!(r.changes.remove.contains(&"polyglot".to_string()));
+        assert!(!r.changes.remove.contains(&"browser-user".to_string()));
     }
 
     #[test]

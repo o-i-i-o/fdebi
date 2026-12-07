@@ -40,11 +40,47 @@ pub fn init() {
 }
 
 /// 翻译带 `{0}`/`{1}` 编号占位符的模板并代入参数。
-/// 未命中翻译时模板即英文原文。
+/// 未命中翻译时模板即英文原文。单遍扫描:代入内容中的 `{n}` 不再被
+/// 二次替换(文件名等参数值可能含花括号)。
 pub fn tf(template: &str, args: &[&str]) -> String {
-    let mut s = gettext(template);
-    for (i, arg) in args.iter().enumerate() {
-        s = s.replace(&format!("{{{i}}}"), arg);
+    let translated = gettext(template);
+    let bytes = translated.as_bytes();
+    let mut out = String::with_capacity(translated.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < bytes.len()
+                && bytes[j] == b'}'
+                && let Ok(idx) = translated[i + 1..j].parse::<usize>()
+                && let Some(arg) = args.get(idx)
+            {
+                out.push_str(arg);
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = translated[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    s
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tf;
+
+    #[test]
+    fn tf_substitutes_without_reprocessing_args() {
+        // 参数值里的 `{1}` 不得被后续占位符替换破坏
+        assert_eq!(tf("{0}-{1}", &["a{1}", "b"]), "a{1}-b");
+        assert_eq!(tf("x={0}", &["{0}"]), "x={0}");
+        assert_eq!(tf("no placeholder", &["a"]), "no placeholder");
+        assert_eq!(tf("{9}", &["a"]), "{9}");
+    }
 }

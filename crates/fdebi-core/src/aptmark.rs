@@ -13,39 +13,47 @@ use std::process::{Command, Stdio};
 
 use crate::error::FdebiError;
 use crate::install::CancelHandle;
-use crate::sysstate::base_name;
 use crate::ui::InstallProgress;
 
-/// 从求解器的 install 集筛出“随包依赖”:去掉本地包自身(显式安装)
+/// 从求解器的 install 集筛出“随包依赖”:去掉本地包自身(显式安装)。
+/// 按完整 key(含 `:arch`)比较:同名异架构依赖是别的包,不能误排除。
 pub fn dependency_names(install: &[String], local: &str) -> Vec<String> {
-    let local_base = base_name(local);
     install
         .iter()
-        .filter(|key| base_name(key) != local_base)
+        .filter(|key| key.as_str() != local)
         .cloned()
         .collect()
 }
 
-/// 安装成功后补齐标记:依赖 → auto,本地包 → manual
+/// 安装成功后补齐标记:依赖 → auto,本地包 → manual。
+/// auto 与 manual 独立执行:一方失败不跳过另一方,返回首个错误。
 pub fn apply(
     progress: &dyn InstallProgress,
     cancel: &CancelHandle,
     auto: &[String],
     manual: &str,
 ) -> Result<(), FdebiError> {
+    let mut first_err: Option<FdebiError> = None;
     if !auto.is_empty() {
         if cancel.is_cancelled() {
             return Err(FdebiError::Cancelled);
         }
-        run(progress, "auto", auto)?;
+        if let Err(e) = run(progress, "auto", auto) {
+            first_err = Some(e);
+        }
     }
     if !manual.is_empty() {
         if cancel.is_cancelled() {
-            return Err(FdebiError::Cancelled);
+            return Err(first_err.unwrap_or(FdebiError::Cancelled));
         }
-        run(progress, "manual", &[manual.to_string()])?;
+        if let Err(e) = run(progress, "manual", &[manual.to_string()]) {
+            first_err.get_or_insert(e);
+        }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// 执行一次 apt-mark,输出逐行转发(成功与失败信息都进终端视图)
@@ -91,12 +99,12 @@ mod tests {
     }
 
     #[test]
-    fn same_name_other_arch_stays_manual() {
-        // 本地包自身的键可能带架构后缀;按基名排除
+    fn same_name_other_arch_is_not_local() {
+        // 同名异架构是另一个包(可能是本地包的依赖),必须保留 auto 标记
         let install = vec!["myapp:i386".to_string(), "libfoo".to_string()];
         assert_eq!(
             dependency_names(&install, "myapp"),
-            vec!["libfoo".to_string()]
+            vec!["myapp:i386".to_string(), "libfoo".to_string()]
         );
     }
 

@@ -9,10 +9,17 @@
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 use crate::control::parse_control;
 use crate::error::FdebiError;
+use crate::i18n::gettext;
+
+/// control.tar 压缩体上限:正常包仅数 KB~数 MB,超过即视为异常输入,
+/// 避免免授权分析被压缩炸弹拖垮 root 守护进程。
+const MAX_CONTROL_TAR_BYTES: u64 = 16 * 1024 * 1024;
+/// control.tar 解压后上限(含脚本/md5sums/conffiles,正常远小于此)。
+const MAX_CONTROL_PLAIN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 已打开的 .deb:control 内容与解析结果
 pub struct DebFile {
@@ -27,6 +34,13 @@ impl DebFile {
         let path = path.as_ref();
         let file = File::open(path)
             .map_err(|e| FdebiError::OpenFailed(path.to_path_buf(), e.to_string()))?;
+        Self::from_file(path.to_path_buf(), file)
+    }
+
+    /// 从已打开的 fd 解析:调用方可在同一 fd 上先计算内容哈希,
+    /// 保证“分析所见内容”与“记录的哈希”指向同一 inode,避免路径
+    /// 在 open 与 hash 之间被替换。
+    pub fn from_file(path: PathBuf, file: File) -> Result<Self, FdebiError> {
         let mut archive = ar::Archive::new(file);
 
         let mut control_tar: Option<Vec<u8>> = None;
@@ -39,15 +53,22 @@ impl DebFile {
                 continue;
             }
             let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
+            entry
+                .take(MAX_CONTROL_TAR_BYTES + 1)
+                .read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_CONTROL_TAR_BYTES {
+                return Err(FdebiError::ControlDecompress(gettext(
+                    "control.tar is too large",
+                )));
+            }
             control_tar = Some(data);
         }
 
-        let control_tar = control_tar.ok_or_else(|| FdebiError::NotADeb(path.to_path_buf()))?;
+        let control_tar = control_tar.ok_or_else(|| FdebiError::NotADeb(path.clone()))?;
         let control_bytes = extract_control_bytes(decompress_control_tar(&control_tar)?)?;
         let paragraphs = parse_control(&String::from_utf8_lossy(&control_bytes));
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             control_tar,
             control_bytes,
             paragraphs,
@@ -85,17 +106,36 @@ impl DebFile {
         Ok(out)
     }
 
-    /// data.tar 成员名列表(按 tar 流顺序)
-    pub fn data_filelist(&self) -> Result<Vec<String>, FdebiError> {
-        let child = Command::new("dpkg-deb")
+    /// 启动 `dpkg-deb --fsys-tarfile`,调用方负责读取 stdout 并 `wait()`
+    /// 回收子进程(常驻 root 守护进程不能留下僵尸)。
+    fn spawn_fsys_tarfile(&self) -> Result<Child, FdebiError> {
+        Ok(Command::new("dpkg-deb")
             .arg("--fsys-tarfile")
             .arg(&self.path)
-            .stdout(std::process::Stdio::piped())
-            .spawn()?;
-        let mut out = Vec::new();
-        for entry in tar::Archive::new(child.stdout.expect("piped stdout")).entries()? {
-            let entry = entry?;
-            out.push(normalize_member(&entry.path()?.to_string_lossy()));
+            .stdout(Stdio::piped())
+            .spawn()?)
+    }
+
+    /// data.tar 成员名列表(按 tar 流顺序)
+    pub fn data_filelist(&self) -> Result<Vec<String>, FdebiError> {
+        let mut child = self.spawn_fsys_tarfile()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        // 无论读取成功与否都 wait 回收子进程
+        let result = (|| -> Result<Vec<String>, FdebiError> {
+            let mut out = Vec::new();
+            for entry in tar::Archive::new(stdout).entries()? {
+                let entry = entry?;
+                out.push(normalize_member(&entry.path()?.to_string_lossy()));
+            }
+            Ok(out)
+        })();
+        let status = child.wait()?;
+        let out = result?;
+        if !status.success() {
+            return Err(FdebiError::Subprocess(
+                "dpkg-deb --fsys-tarfile".into(),
+                format!("exit status {}", status.code().unwrap_or(-1)),
+            ));
         }
         Ok(out)
     }
@@ -114,22 +154,32 @@ impl DebFile {
         Ok(Vec::new())
     }
 
-    /// data.tar 内单文件内容(name 为去前缀后的展示名)
-    pub fn data_content(&self, name: &str) -> Result<Vec<u8>, FdebiError> {
-        let child = Command::new("dpkg-deb")
-            .arg("--fsys-tarfile")
-            .arg(&self.path)
-            .stdout(std::process::Stdio::piped())
-            .spawn()?;
-        for entry in tar::Archive::new(child.stdout.expect("piped stdout")).entries()? {
-            let mut entry = entry?;
-            if normalize_member(&entry.path()?.to_string_lossy()) == name {
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes)?;
-                return Ok(bytes);
+    /// data.tar 内单文件内容(name 为去前缀后的展示名)。
+    /// 成员不存在返回 `None`(与“存在但为空文件”区分);子进程始终 wait 回收。
+    pub fn data_content(&self, name: &str) -> Result<Option<Vec<u8>>, FdebiError> {
+        let mut child = self.spawn_fsys_tarfile()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let result = (|| -> Result<Option<Vec<u8>>, FdebiError> {
+            for entry in tar::Archive::new(stdout).entries()? {
+                let mut entry = entry?;
+                if normalize_member(&entry.path()?.to_string_lossy()) == name {
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes)?;
+                    return Ok(Some(bytes));
+                }
             }
+            Ok(None)
+        })();
+        let status = child.wait()?;
+        match result? {
+            // 提前关闭管道可能让 dpkg-deb 收到 SIGPIPE;已拿到目标内容即成功
+            Some(bytes) => Ok(Some(bytes)),
+            None if status.success() => Ok(None),
+            None => Err(FdebiError::Subprocess(
+                "dpkg-deb --fsys-tarfile".into(),
+                format!("exit status {}", status.code().unwrap_or(-1)),
+            )),
         }
-        Ok(Vec::new())
     }
 
     /// 包声明的 conffiles 列表(DEBIAN/conffiles 成员,每行一个绝对路径;
@@ -155,47 +205,97 @@ fn normalize_member(name: &str) -> String {
     }
 }
 
-/// control.tar 原始字节 → 解压后的 tar 字节(魔数判定:gz/xz/zstd,
-/// 其余按无压缩处理;均纯 Rust 后端,与索引解压同一套依赖)
+/// 带上限的读取:超过 control.tar 解压上限即报错,避免无界内存增长
+fn capped_read<R: Read>(r: R) -> Result<Vec<u8>, FdebiError> {
+    let mut out = Vec::new();
+    r.take(MAX_CONTROL_PLAIN_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?;
+    if out.len() as u64 > MAX_CONTROL_PLAIN_BYTES {
+        return Err(FdebiError::ControlDecompress(
+            "control.tar expands beyond limit".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// 带上限的 writer(xz 解压是 Write 接口,不能直接 `take`)
+struct LimitedVec {
+    buf: Vec<u8>,
+    limit: u64,
+}
+
+impl std::io::Write for LimitedVec {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() as u64 + data.len() as u64 > self.limit {
+            return Err(std::io::Error::other("control.tar expands beyond limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// control.tar 原始字节 → 解压后的 tar 字节(魔数判定:gz/xz/zstd/bz2/
+/// LZMA-alone,其余按无压缩处理;均纯 Rust 后端,与索引解压同一套依赖)。
+/// 解压结果有大小上限,防止压缩炸弹。
 fn decompress_control_tar(data: &[u8]) -> Result<Vec<u8>, FdebiError> {
     const GZ: [u8; 2] = [0x1f, 0x8b];
     const XZ: [u8; 6] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
     const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+    const BZ2: &[u8] = b"BZh";
     if data.starts_with(&GZ) {
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(data)
-            .read_to_end(&mut out)
-            .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?;
-        Ok(out)
+        capped_read(flate2::read::GzDecoder::new(data))
     } else if data.starts_with(&XZ) {
-        let mut out = Vec::new();
+        let mut out = LimitedVec {
+            buf: Vec::new(),
+            limit: MAX_CONTROL_PLAIN_BYTES,
+        };
         lzma_rs::xz_decompress(&mut Cursor::new(data), &mut out)
             .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?;
-        Ok(out)
+        Ok(out.buf)
     } else if data.starts_with(&ZSTD) {
-        let mut out = Vec::new();
-        ruzstd::StreamingDecoder::new(data)
-            .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?
-            .read_to_end(&mut out)
+        let decoder = ruzstd::StreamingDecoder::new(data)
             .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?;
-        Ok(out)
+        capped_read(decoder)
+    } else if data.starts_with(BZ2) {
+        capped_read(bzip2::read::BzDecoder::new(data))
+    } else if data.len() >= 5 && data[0] == 0x5d && data[1] == 0x00 {
+        // LZMA-alone(.lzma):属性字节 0x5d(lc=3,lp=0,pb=2)+ 4 字节字典大小
+        let mut out = LimitedVec {
+            buf: Vec::new(),
+            limit: MAX_CONTROL_PLAIN_BYTES,
+        };
+        lzma_rs::lzma_decompress(&mut Cursor::new(data), &mut out)
+            .map_err(|e| FdebiError::ControlDecompress(e.to_string()))?;
+        Ok(out.buf)
+    } else if data.len() as u64 > MAX_CONTROL_PLAIN_BYTES {
+        Err(FdebiError::ControlDecompress(
+            "control.tar expands beyond limit".into(),
+        ))
     } else {
         Ok(data.to_vec())
     }
 }
 
-/// 解压后的 control.tar → control 文件字节
+/// 解压后的 control.tar → control 文件字节。
+/// 只接受根成员 `control`(规范化后严格等于),重复成员取最后一个
+/// (与 tar 解包/ dpkg-deb 的覆盖语义一致),避免嵌套 `foo/control` 抢先。
 fn extract_control_bytes(plain_tar: Vec<u8>) -> Result<Vec<u8>, FdebiError> {
     let mut tar = tar::Archive::new(Cursor::new(plain_tar));
+    let mut found: Option<Vec<u8>> = None;
     for entry in tar.entries()? {
         let mut entry = entry?;
-        if entry.path()?.file_name().and_then(|s| s.to_str()) == Some("control") {
+        if normalize_member(&entry.path()?.to_string_lossy()) == "control" {
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes)?;
-            return Ok(bytes);
+            found = Some(bytes);
         }
     }
-    Err(FdebiError::MissingControl)
+    found.ok_or(FdebiError::MissingControl)
 }
 
 #[cfg(test)]
@@ -224,6 +324,24 @@ mod tests {
         assert_eq!(deb.control_filelist().unwrap(), vec!["./", "control"]);
     }
 
+    /// 旧式 control.tar.bz2 / LZMA-alone 解压(魔数识别 + 大小上限)
+    #[test]
+    fn control_tar_bzip2_and_lzma_roundtrip() {
+        use std::io::Write as _;
+        let plain = b"0123456789 control.tar payload".repeat(10);
+
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+        bz.write_all(&plain).unwrap();
+        let bz = bz.finish().unwrap();
+        assert!(bz.starts_with(b"BZh"));
+        assert_eq!(decompress_control_tar(&bz).unwrap(), plain);
+
+        let mut lz = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(&plain), &mut lz).unwrap();
+        assert_eq!(lz[0], 0x5d);
+        assert_eq!(decompress_control_tar(&lz).unwrap(), plain);
+    }
+
     /// 包声明 conffiles 的解析(fixture 自带 conffiles 成员)
     #[test]
     fn conffiles_list_from_control() {
@@ -241,17 +359,45 @@ mod tests {
         // 长度基准来自 dpkg-deb -c(test4 固定内容);内嵌 NUL 是
         // flow::content_preview 二进制判定与 MIME 展示的关键样本
         let deb = test4();
-        let bin = deb.data_content("..deb").unwrap();
+        let bin = deb.data_content("..deb").unwrap().unwrap();
         assert_eq!(bin.len(), 904);
         assert!(bin.contains(&0));
-        assert_eq!(deb.data_content(".deb").unwrap().len(), 1396);
+        assert_eq!(deb.data_content(".deb").unwrap().unwrap().len(), 1396);
     }
 
     #[test]
-    fn content_of_missing_member_is_empty() {
+    fn content_of_missing_member_is_none() {
         let deb = test4();
-        assert!(deb.data_content("no-such-file").unwrap().is_empty());
+        // 缺失成员与“存在但为空”必须区分:conffile 预检据此跳过
+        assert!(deb.data_content("no-such-file").unwrap().is_none());
         assert!(deb.control_content("no-such-file").unwrap().is_empty());
+    }
+
+    /// 嵌套 `foo/control` 不能被当作根 `control`(confused deputy 防护)
+    #[test]
+    fn control_member_must_be_at_root() {
+        fn append(builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]) {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder.append_data(&mut h, name, data).unwrap();
+        }
+
+        // 只有嵌套成员:必须报 MissingControl
+        let mut only_nested = tar::Builder::new(Vec::new());
+        append(&mut only_nested, "foo/control", b"Package: fake\n");
+        assert!(matches!(
+            extract_control_bytes(only_nested.into_inner().unwrap()),
+            Err(FdebiError::MissingControl)
+        ));
+
+        // 同时存在:取根成员(重复时最后一个)
+        let mut both = tar::Builder::new(Vec::new());
+        append(&mut both, "foo/control", b"Package: fake\n");
+        append(&mut both, "control", b"Package: real\n");
+        let bytes = extract_control_bytes(both.into_inner().unwrap()).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("Package: real"));
     }
 
     #[test]
@@ -342,7 +488,10 @@ mod tests {
             files.contains(&"usr/share/doc/data-zst/README".to_string()),
             "{files:?}"
         );
-        let readme = deb.data_content("usr/share/doc/data-zst/README").unwrap();
+        let readme = deb
+            .data_content("usr/share/doc/data-zst/README")
+            .unwrap()
+            .expect("member exists");
         assert_eq!(String::from_utf8_lossy(&readme), "hello-data\n");
     }
 

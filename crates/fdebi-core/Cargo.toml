@@ -24,5 +24,6 @@ md-5.workspace = true
 lz4_flex.workspace = true
 lzma-rs.workspace = true
 ruzstd.workspace = true
+bzip2.workspace = true
 # 仅 bin target(main.rs)引用;库不使用,不影响 daemon/gtk 链接产物
 clap.workspace = true

@@ -83,3 +83,4 @@ pub type AnalyzeItem = (
     bool,
 );
 pub use version::cmp_version;
+pub use version::version_is_valid;

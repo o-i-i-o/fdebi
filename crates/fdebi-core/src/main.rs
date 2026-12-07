@@ -135,8 +135,17 @@ fn run(args: &Args, conf_policy: ConfPolicy, cancel: &CancelHandle) -> i32 {
             )
         );
     }
+    // 批量分析:按批内依赖拓扑序求解,前序可安装包注入后续上下文,
+    // 避免“A 依赖同批 B”被误判不可安装(与守护进程 resolve_batch 一致)
+    let opened: Vec<&DebFile> = items.iter().filter_map(|it| it.deb.as_ref()).collect();
+    let mut verdicts = solver::resolve_batch(&sys, &opened).into_iter();
     for item in &items {
-        match analyze_item(&sys, item) {
+        let precomputed = if item.deb.is_some() {
+            verdicts.next()
+        } else {
+            None
+        };
+        match analyze_item(&sys, item, precomputed) {
             Ok(res) => unauthenticated.extend(res.changes.unauthenticated.iter().cloned()),
             Err(_) => analysis_failed = true,
         }
@@ -199,8 +208,13 @@ fn sys_cached(
     Ok(Arc::new(SysState::load(apt_opts)?))
 }
 
-/// 打印单个 deb 的分析方案;可安装时返回其求解结果
-fn analyze_item(sys: &SysState, item: &Item) -> Result<Resolution, String> {
+/// 打印单个 deb 的分析方案;可安装时返回其求解结果。
+/// `precomputed` 为批量求解结果(含批内依赖上下文),缺失时单独求解。
+fn analyze_item(
+    sys: &SysState,
+    item: &Item,
+    precomputed: Option<Result<Verdict, FdebiError>>,
+) -> Result<Resolution, String> {
     println!("==> {}", item.path_str);
     if let Some(reason) = &item.error {
         eprintln!("    {reason}");
@@ -229,7 +243,7 @@ fn analyze_item(sys: &SysState, item: &Item) -> Result<Resolution, String> {
     }
 
     let conflicts = conffile::conflicts(deb, sys);
-    match solver::resolve(sys, deb) {
+    match precomputed.unwrap_or_else(|| solver::resolve(sys, deb)) {
         Ok(Verdict::Installable(res)) => {
             let install = res
                 .changes
@@ -330,6 +344,7 @@ fn install_phase(
             };
             LocalMeta {
                 name: field("Package"),
+                version: field("Version"),
                 depends: field("Depends"),
                 pre_depends: field("Pre-Depends"),
                 provides: field("Provides"),
@@ -429,6 +444,7 @@ fn install_phase(
         let batch = InstallBatch {
             local: item.path.clone(),
             local_stamp: item.stamp,
+            local_sha256: None,
             dep_debs: resolution
                 .downloads
                 .iter()

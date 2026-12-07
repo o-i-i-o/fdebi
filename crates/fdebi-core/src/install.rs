@@ -20,7 +20,7 @@
 //! - 取消:[`CancelHandle`] 标志位 + 对子进程组发 SIGTERM
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -75,6 +75,33 @@ pub struct CancelHandle {
     pgid: Mutex<Option<u32>>,
 }
 
+/// 读取进程启动时间(/proc/<pid>/stat 第 22 字段),用于在补发 SIGKILL
+/// 前确认 pid 未被复用。
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm 字段可能含空格/括号,从最后一个 ')' 之后开始数
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// 向子进程组发 SIGTERM;5 秒后若同一进程仍存活则补发 SIGKILL。
+/// 维护脚本忽略 SIGTERM 时也能结束事务、释放 dpkg 锁。
+fn terminate_group(pid: u32) {
+    // process_group(0) 使子进程自成一个进程组,pgid == 子 pid;
+    // 负 pid 表示向整组投递,维护脚本等子进程也一并收到信号
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    let Some(start) = proc_start_time(pid) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        // 启动时间一致才说明是同一个进程,避免 pid 复用后误杀
+        if proc_start_time(pid) == Some(start) {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+    });
+}
+
 impl CancelHandle {
     pub fn new() -> Self {
         Self::default()
@@ -88,14 +115,18 @@ impl CancelHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(pid) = *self.pgid.lock().unwrap() {
-            // process_group(0) 使子进程自成一个进程组,pgid == 子 pid;
-            // 负 pid 表示向整组投递,维护脚本等子进程也一并收到 SIGTERM
-            unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            terminate_group(pid);
         }
     }
 
     pub(crate) fn register(&self, pid: u32) {
-        *self.pgid.lock().unwrap() = Some(pid);
+        let mut slot = self.pgid.lock().unwrap();
+        *slot = Some(pid);
+        // 取消发生在 spawn 与 register 之间:锁内补发信号,避免整包装完
+        // 才返回 Cancelled
+        if self.cancelled.load(Ordering::SeqCst) {
+            terminate_group(pid);
+        }
     }
 
     pub(crate) fn unregister(&self) {
@@ -121,7 +152,13 @@ pub struct FileStamp {
 impl FileStamp {
     pub fn capture(path: &Path) -> Result<Self, FdebiError> {
         let m = std::fs::metadata(path)?;
-        Ok(Self {
+        Ok(Self::from_metadata(&m))
+    }
+
+    /// 从已打开文件的元数据构造:与解析所用 fd 一致,避免路径在
+    /// open 与 stat 之间被替换。
+    pub fn from_metadata(m: &std::fs::Metadata) -> Self {
+        Self {
             dev: m.dev(),
             ino: m.ino(),
             size: m.len(),
@@ -129,7 +166,7 @@ impl FileStamp {
             mtime_nsec: m.mtime_nsec(),
             ctime: m.ctime(),
             ctime_nsec: m.ctime_nsec(),
-        })
+        }
     }
 
     /// 文件仍存在且指纹一致
@@ -235,6 +272,8 @@ pub struct InstallBatch {
     pub local: PathBuf,
     /// 打开 deb 时捕获的指纹;Some 时 dpkg 执行前复核
     pub local_stamp: Option<FileStamp>,
+    /// 打开 deb 时计算的内容哈希;Some 时 dpkg 执行前复核内容
+    pub local_sha256: Option<[u8; 32]>,
     /// 已下载的依赖 deb(download_all 的产物)
     pub dep_debs: Vec<PathBuf>,
     /// 需先卸载的冲突包(求解器给出的 remove 集)
@@ -268,6 +307,9 @@ pub fn install(
         progress.stage(&gettext("Removing conflicting packages..."));
         let mut cmd = Command::new("dpkg");
         cmd.arg("--auto-deconfigure").arg("-r");
+        // 卸载也走普通管道,统一非交互并固定英文输出
+        cmd.env("DEBIAN_FRONTEND", "noninteractive");
+        cmd.env("LC_ALL", "C");
         for name in &batch.remove {
             cmd.arg(name);
         }
@@ -312,6 +354,8 @@ pub fn install(
         "noninteractive"
     };
     cmd.env("DEBIAN_FRONTEND", frontend);
+    // 失败分类依赖英文输出;守护进程 locale 可能非 C,必须固定
+    cmd.env("LC_ALL", "C");
     let outcome = if batch.interactive {
         let (code, tail) = pty::run(cmd, progress, cancel, input)?;
         DpkgOutcome { code, tail }
@@ -338,6 +382,7 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
     struct Item {
         path: PathBuf,
         name: String,
+        version: String,
         depends: String,
         pre_depends: String,
         provides: String,
@@ -350,6 +395,7 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
                 Item {
                     path: path.clone(),
                     name: field("Package"),
+                    version: field("Version"),
                     depends: field("Depends"),
                     pre_depends: field("Pre-Depends"),
                     provides: field("Provides"),
@@ -358,6 +404,7 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
             Err(_) => Item {
                 path: path.clone(),
                 name: String::new(),
+                version: String::new(),
                 depends: String::new(),
                 pre_depends: String::new(),
                 provides: String::new(),
@@ -369,6 +416,7 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
         .iter()
         .map(|it| LocalMeta {
             name: &it.name,
+            version: &it.version,
             depends: &it.depends,
             pre_depends: &it.pre_depends,
             provides: &it.provides,
@@ -404,6 +452,25 @@ fn mark_installed(progress: &dyn InstallProgress, cancel: &CancelHandle, batch: 
     }
 }
 
+/// Debian 包名格式校验(可带 `:arch` 后缀)。
+/// 只接受小写字母/数字与 `+.-`,首字符为字母或数字;拒绝空串与 `-` 开头,
+/// 防止把 D-Bus 传入的字符串当作 dpkg 选项。
+pub fn valid_package_name(name: &str) -> bool {
+    let (base, arch) = match name.split_once(':') {
+        Some((b, a)) => (b, Some(a)),
+        None => (name, None),
+    };
+    let valid_part = |s: &str, first: fn(char) -> bool| {
+        !s.is_empty()
+            && s.chars().next().is_some_and(first)
+            && s.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.')
+            })
+    };
+    valid_part(base, |c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && arch.is_none_or(|a| valid_part(a, |c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+}
+
 /// 执行卸载,返回 dpkg 执行结果(dpkg 语义:反向依赖会阻止卸载并报错)
 pub fn remove(
     ui: &dyn Ui,
@@ -414,10 +481,17 @@ pub fn remove(
     if cancel.is_cancelled() {
         return Err(FdebiError::Cancelled);
     }
+    if !valid_package_name(name) {
+        return Err(FdebiError::InvalidPackageName(name.to_string()));
+    }
     lock::wait_until_idle(progress, cancel)?;
     progress.stage(&gettext("Removing packages..."));
     let mut cmd = Command::new("dpkg");
-    cmd.arg("-r").arg(name);
+    // `--` 终止选项解析:即使校验有遗漏也不会把包名当选项
+    cmd.arg("-r").arg("--").arg(name);
+    // 非交互管道:维护脚本的 debconf 问题按默认值处理,避免无 tty 阻塞
+    cmd.env("DEBIAN_FRONTEND", "noninteractive");
+    cmd.env("LC_ALL", "C");
     let report = InstallReport::from_outcome(run_dpkg(cmd, progress, cancel)?);
     if report.code != 0 {
         let _ = ui.alert(
@@ -435,6 +509,14 @@ fn verify_inputs(batch: &InstallBatch) -> Result<(), FdebiError> {
         && !stamp.matches(&batch.local)
     {
         return Err(FdebiError::FileChanged(batch.local.clone()));
+    }
+    // 内容哈希与打开时一致:即使文件被改写又把 mtime/ctime 恢复,
+    // 也能发现替换
+    if let Some(expected) = batch.local_sha256 {
+        match crate::download::sha256_file(&batch.local) {
+            Ok(got) if got == expected => {}
+            _ => return Err(FdebiError::FileChanged(batch.local.clone())),
+        }
     }
     for deb in &batch.dep_debs {
         if !deb.exists() {
@@ -472,7 +554,8 @@ fn run_dpkg(
     let status = child.wait();
     cancel.unregister();
     let status = status?;
-    if cancel.is_cancelled() {
+    // 子进程已成功退出后收到取消:安装实际已完成,不能当作取消而漏记
+    if cancel.is_cancelled() && !status.success() {
         return Err(FdebiError::Cancelled);
     }
     Ok(DpkgOutcome {
@@ -484,27 +567,21 @@ fn run_dpkg(
 /// 输出尾部保留行数(失败归类只需末尾的诊断信息)
 pub(crate) const TAIL_LINES: usize = 200;
 
-/// 合并子进程 stdout/stderr 逐行转发到 progress,返回输出尾部
+/// 合并子进程 stdout/stderr 逐行转发到 progress,返回输出尾部。
+/// 按字节读到换行后 lossy 转换:非 UTF-8 行不会中断读取(否则会丢弃
+/// 后续诊断信息,失败分类拿不到尾部)。
 fn forward_output(child: &mut Child, progress: &dyn InstallProgress) -> Vec<String> {
     let (tx, rx) = mpsc::channel::<String>();
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
         let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
+            forward_lines(out, tx);
         }));
     }
     if let Some(err) = child.stderr.take() {
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
+            forward_lines(err, tx);
         }));
     }
     // 两个 reader 线程都结束后 channel 关闭,循环退出
@@ -520,6 +597,27 @@ fn forward_output(child: &mut Child, progress: &dyn InstallProgress) -> Vec<Stri
         let _ = t.join();
     }
     tail.into()
+}
+
+/// 从 reader 按字节读到换行,lossy 转换后发送;读取错误时结束该流
+fn forward_lines<R: Read>(reader: R, tx: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                let line = text.strip_suffix('\n').unwrap_or(&text);
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if tx.send(line.to_string()).is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]

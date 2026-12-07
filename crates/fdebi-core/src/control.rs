@@ -9,11 +9,11 @@ pub struct ControlParagraph {
 }
 
 impl ControlParagraph {
-    /// 取字段原文(未修剪)
+    /// 取字段原文(未修剪)。dpkg 字段名大小写不敏感(Debian Policy 5.1)
     pub fn get(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
-            .find(|(k, _)| k == name)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
@@ -94,5 +94,13 @@ mod tests {
         let paras = parse_control(text);
         assert_eq!(paras.len(), 2);
         assert_eq!(paras[1].get("Version"), Some(" 1"));
+    }
+
+    #[test]
+    fn field_lookup_is_case_insensitive() {
+        // dpkg 字段名大小写不敏感;构造者写 PACKAGE:/VERSION: 也必须能取到
+        let paras = parse_control("PACKAGE: foo\nVERSION: 1.0\n");
+        assert_eq!(paras[0].get("Package"), Some(" foo"));
+        assert_eq!(paras[0].get("Version"), Some(" 1.0"));
     }
 }

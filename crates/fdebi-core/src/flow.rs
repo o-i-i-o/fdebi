@@ -58,11 +58,16 @@ pub fn description_parts(raw: &str) -> (String, String) {
             continue;
         }
         let content = trimmed.trim_start();
-        if let Some(rest) = content
-            .strip_prefix("* ")
-            .or_else(|| content.strip_prefix("- "))
+        // 去掉格式空格后仍存在的前导空白属于内容缩进:项目符号转换时
+        // 保留它;缩进达到 2 个空格以上视为 verbatim 块,不做项目符号转换
+        let indent_len = trimmed.len() - content.len();
+        let indent = &trimmed[..indent_len];
+        if indent_len <= 1
+            && let Some(rest) = content
+                .strip_prefix("* ")
+                .or_else(|| content.strip_prefix("- "))
         {
-            body.push(format!("• {rest}"));
+            body.push(format!("{indent}• {rest}"));
         } else {
             body.push(trimmed.to_string());
         }
@@ -139,8 +144,15 @@ mod tests {
 
     #[test]
     fn description_bullets_are_normalized() {
-        let (_, body) = description_parts("s\n  * one\n  - two\n");
+        let (_, body) = description_parts("s\n * one\n - two\n");
         assert_eq!(body, "• one\n• two");
+    }
+
+    /// 嵌套项目符号保留相对缩进;更深的缩进视为 verbatim,不转换
+    #[test]
+    fn description_bullets_keep_indent_but_not_verbatim() {
+        let (_, body) = description_parts("s\n  * nested\n    * code\n");
+        assert_eq!(body, " • nested\n   * code");
     }
 
     #[test]

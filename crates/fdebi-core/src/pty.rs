@@ -185,22 +185,32 @@ fn open_pty() -> io::Result<(File, File)> {
 }
 
 /// 读主端并按行发送;无换行的片段(提示符)立即发送,半截多字节字符
-/// 留待下一轮(避免把 UTF-8 拆成替换字符)
+/// 留待下一轮(避免把 UTF-8 拆成替换字符)。`pending` 设上限,持续无
+/// 换行的输出不会无界增长;转义解析状态跨读持久,CSI/OSC 被读边界
+/// 切开时仍能完整吞掉。
 fn read_lines(mut master: File, tx: Sender<String>) {
+    /// 单行未结束时的最大缓存:超过即作为一段输出发送并清空
+    const MAX_PENDING: usize = 64 * 1024;
     let mut buf = [0u8; 4096];
     let mut pending: Vec<u8> = Vec::new();
+    let mut esc = EscState::Text;
     loop {
         match master.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 pending.extend_from_slice(&buf[..n]);
                 while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                    send_line(&tx, pending.drain(..=pos).collect());
+                    send_line(&tx, pending.drain(..=pos).collect(), &mut esc);
                 }
                 // 提示符通常无换行:本轮已读完(短读)且剩余是完整 UTF-8 时
-                // 立即呈现;读满缓冲说明长行未完,继续累积避免按块切断
-                if n < buf.len() && !pending.is_empty() && std::str::from_utf8(&pending).is_ok() {
-                    send_line(&tx, std::mem::take(&mut pending));
+                // 立即呈现;读满缓冲说明长行未完,继续累积避免按块切断。
+                // 超过上限则强制作为一段输出发送,防止无换行输出无界增长。
+                if pending.len() >= MAX_PENDING
+                    || (n < buf.len()
+                        && !pending.is_empty()
+                        && std::str::from_utf8(&pending).is_ok())
+                {
+                    send_line(&tx, std::mem::take(&mut pending), &mut esc);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -209,20 +219,20 @@ fn read_lines(mut master: File, tx: Sender<String>) {
         }
     }
     if !pending.is_empty() {
-        send_line(&tx, pending);
+        send_line(&tx, pending, &mut esc);
     }
 }
 
 /// 去掉行尾换行与 CR(pty 输出把 \n 翻译为 \r\n),并清理纯文本视图
 /// 无法解释的终端控制序列(ANSI CSI/OSC、回车、退格等)后发送
-fn send_line(tx: &Sender<String>, mut line: Vec<u8>) {
+fn send_line(tx: &Sender<String>, mut line: Vec<u8>, esc: &mut EscState) {
     if line.last() == Some(&b'\n') {
         line.pop();
     }
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    let _ = tx.send(sanitize(&line));
+    let _ = tx.send(sanitize_with(&line, esc));
 }
 
 /// 转义序列解析状态
@@ -246,12 +256,19 @@ enum EscState {
 /// - 去掉 ANSI CSI(颜色、光标、括号粘贴等)与 OSC(标题等)序列
 /// - 回车按终端语义回到行首(清除本行已累积内容),其余 C0 控制字符丢弃
 /// - 退格按终端语义删除前一个字符;保留制表符
+#[cfg(test)]
 fn sanitize(raw: &[u8]) -> String {
+    let mut state = EscState::Text;
+    sanitize_with(raw, &mut state)
+}
+
+/// 与 [`sanitize`] 相同,但转义解析状态由调用方持久保存:
+/// 跨多次读取/多行输出的 CSI/OSC 不会因状态重置而残留残片。
+fn sanitize_with(raw: &[u8], state: &mut EscState) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len());
-    let mut state = EscState::Text;
     for ch in text.chars() {
-        state = match state {
+        *state = match *state {
             EscState::Text => match ch {
                 '\x1b' => EscState::Esc,
                 '\r' => {
@@ -421,5 +438,15 @@ mod tests {
         assert_eq!(sanitize("中\x08文".as_bytes()), "文");
         // 制表符保留,其余 C0 控制字符丢弃
         assert_eq!(sanitize(b"a\tb\x07c"), "a\tbc");
+    }
+
+    #[test]
+    fn escape_state_persists_across_chunks() {
+        let mut state = EscState::Text;
+        assert_eq!(sanitize_with(b"\x1b[", &mut state), "");
+        assert_eq!(sanitize_with(b"31mred", &mut state), "red");
+        let mut osc = EscState::Text;
+        assert_eq!(sanitize_with(b"\x1b]0;ti", &mut osc), "");
+        assert_eq!(sanitize_with(b"tle\x07ok", &mut osc), "ok");
     }
 }
