@@ -68,6 +68,16 @@ if command -v strip >/dev/null; then
 fi
 
 INSTALLED_SIZE=$(du -sk "$STAGE" | cut -f1)
+
+# fdebi-daemon 动态链接 libapt-pkg,运行时包名随发行版变化(Debian/Ubuntu
+# 24.04 为 libapt-pkg6.0t64,22.04 为 libapt-pkg6.0,26.10 起为 libapt-pkg7.0)。
+# 写死任一名字都会在其它发行版上导致依赖不满足,因此按实际链接的 SONAME
+# 反查提供该文件的包。
+APT_PKG_LIB=$(ldd target/release/fdebi-daemon | awk '/libapt-pkg\.so/{print $3; exit}')
+APT_PKG_PKG=$(dpkg-query -S "$APT_PKG_LIB" 2>/dev/null | head -1 | cut -d: -f1 || true)
+[[ -n "$APT_PKG_PKG" ]] || { echo "错误:无法确定 $APT_PKG_LIB 所属的软件包" >&2; exit 1; }
+echo "==> libapt-pkg 运行时依赖: $APT_PKG_PKG"
+
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: $NAME
 Version: $VERSION
@@ -75,11 +85,11 @@ Section: admin
 Priority: optional
 Architecture: $ARCH
 Maintainer: fdebi maintainers <fdebi@localhost>
-Depends: libgtk-4-1, dbus, polkitd | policykit-1, apt, file, shared-mime-info
+Depends: libgtk-4-1, dbus, polkitd | policykit-1, apt, $APT_PKG_PKG, file, shared-mime-info
 Installed-Size: $INSTALLED_SIZE
 Description: 本地 .deb 安装器(fdebi)
  特权分离架构:D-Bus 守护进程执行解析/下载/dpkg 安装,GTK4 瘦客户端
- 无特权运行;依赖求解为纯 Rust SAT 实现。
+ 无特权运行;依赖求解、仓库候选选择与包下载由 libapt-pkg 完成。
 EOF
 
 echo "==> dpkg-deb --build"

@@ -529,7 +529,6 @@ dependencies = [
  "async-channel",
  "async-io",
  "fdebi-core",
- "libc",
  "serde",
  "zbus",
 ]

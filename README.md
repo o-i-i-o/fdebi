@@ -7,7 +7,7 @@ fdebi 只负责 deb 安装；deb 的列表、卸载等包管理功能由独立�
 
 ## 架构
 
-自 v0.2 起，依赖求解不再使用纯 Rust 实现的求解器，而是复用系统 `libapt-pkg`（C++ FFI）：依赖求解、版本比较、仓库候选选择、包下载、apt-mark 标记等能力全部来自 apt 自身，与系统包管理器的行为保持一致；Rust 侧仅保留 deb 解析（`ar`/`tar`/`xz`/`zstd`，纯 Rust）与 conffile 冲突预检（md5 比对）。
+自 v0.2 起，依赖求解不再使用纯 Rust 实现的求解器，而是复用系统 `libapt-pkg`（C++ FFI）：依赖求解、版本比较、仓库候选选择、包下载、apt-mark 标记等能力全部来自 apt 自身，与系统包管理器的行为保持一致；Rust 侧仅保留 deb 解析（`ar`/`tar`/`xz`/`zstd`，纯 Rust）与 conffile 冲突预检（md5 比对）。安装执行遵循 `dpkg -i` 语义：只安装硬依赖，不安装 Recommends/Suggests；已安装更高版本时拒绝静默降级。
 
 ```
 ┌──────────────────┐   D-Bus (org.fdebi)   ┌──────────────────────┐

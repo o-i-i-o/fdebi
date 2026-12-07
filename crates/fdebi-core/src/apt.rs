@@ -138,6 +138,13 @@ impl Apt {
             apt.set_option(key, value)?;
         }
 
+        // 安装执行层是 dpkg -i:只会装本次下载的硬依赖,不会装
+        // Recommends/Suggests。求解计划必须与之一致,否则 GUI 会把
+        // 实际不会安装的推荐包列进变更集。用户在 apt_opts 里也无法
+        // 覆盖 —— 否则同样会造成“展示已装、实际未装”的假象。
+        apt.set_option("APT::Install-Recommends", "false")?;
+        apt.set_option("APT::Install-Suggests", "false")?;
+
         let native = apt.query(fdebi_apt_native_arch);
         if native.is_empty() {
             return Err(FdebiError::Apt(gettext(

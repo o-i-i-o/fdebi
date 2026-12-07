@@ -22,6 +22,16 @@
 
 - GTK 侧改动仅经 `rustfmt` 解析与人工审查：本环境缺 GTK4 开发库（`gtk4.pc`），需在可编译 GTK 的环境复核类型与运行行为。
 - 无剩余已知 P3 缺陷。
+- 守护进程仍在进程内以 root 解析不受信 deb（`native/apt_shim`），未引入独立 worker 进程隔离；解析边界依赖 SEC-01/SEC-03 等校验。完整 libapt-pkg 构建与运行需在安装 `libapt-pkg-dev` 的环境验证。
+
+## 与 `oma` 分支的取舍（2026-12-07）
+
+`oma` 分支采用 `fdebi-apt-worker` + `oma-apt` 的独立 worker 架构；本仓库继续以 `origin/main` 的进程内 `native/apt_shim` 为基线，不引入第二套求解/事务管线。逐提交对照结论：
+
+- 已由 main 独立实现、无需移植：`RefCell` 刷新与未认证对话框借用修复、lintian 移除、0.3.0 版本、仓库候选版本与未认证标记、PTY 交互、取消后 SIGKILL 升级、事务串行化、反向依赖预检、装后健康检查。
+- 已从 `oma` 吸收：求解前显式关闭 `APT::Install-Recommends` / `APT::Install-Suggests`，使分析计划与 `dpkg -i` 的实际安装范围一致；打包脚本按 `ldd` 反查 `libapt-pkg` 运行时包名，避免写死发行版相关 SONAME；修正包描述中已过时的“纯 Rust SAT 求解”说明。
+- 未吸收：`oma-apt` worker 架构（与 main 的 apt shim 互斥，且 worker 仍以 root 分析，未降低不受信 deb 的暴露面）；`APT::Get::allow-downgrades=true`（与 fdebi 明确拒绝静默降级的语义冲突）；`sysstate` / `reverse` / `health` 的纯 Rust 实现（由 `apt.rs` 的 apt cache 等价能力覆盖）。
+- `oma` 分支归档为 tag（`archive/oma-*`）后清理；如需回溯可检出该 tag，不应再向该分支提交。
 
 ## 严重级别定义
 
