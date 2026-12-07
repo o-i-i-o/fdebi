@@ -5,6 +5,14 @@
 fdebi 只负责 deb 安装；deb 的列表、卸载等包管理功能由独立项目 fdebm 实现。
 ### fdebi-core只用于测试，不进入正式打包！！！
 
+## 架构基线
+
+自 2026-12-07 起，**`libapt-pkg` 是 fdebi 唯一的依赖管理基线**：依赖求解、
+版本比较、仓库候选选择、包下载、反向依赖、异常状态检测与 apt-mark 标记全部
+经 `native/apt_shim.cc` 调用系统 libapt-pkg，实际写入由 `dpkg` 执行。纯 Rust
+SAT 求解器与 `oma` 的独立 apt-worker 管线均已停止维护，不再作为并行实现引入。
+决策记录见 [`docs/adr/0001-libapt-pkg-baseline.md`](docs/adr/0001-libapt-pkg-baseline.md)。
+
 ## 架构
 
 自 v0.2 起，依赖求解不再使用纯 Rust 实现的求解器，而是复用系统 `libapt-pkg`（C++ FFI）：依赖求解、版本比较、仓库候选选择、包下载、apt-mark 标记等能力全部来自 apt 自身，与系统包管理器的行为保持一致；Rust 侧仅保留 deb 解析（`ar`/`tar`/`xz`/`zstd`，纯 Rust）与 conffile 冲突预检（md5 比对）。安装执行遵循 `dpkg -i` 语义：只安装硬依赖，不安装 Recommends/Suggests；已安装更高版本时拒绝静默降级。

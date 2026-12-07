@@ -26,7 +26,7 @@
 
 ## 与 `oma` 分支的取舍（2026-12-07）
 
-`oma` 分支采用 `fdebi-apt-worker` + `oma-apt` 的独立 worker 架构；本仓库继续以 `origin/main` 的进程内 `native/apt_shim` 为基线，不引入第二套求解/事务管线。逐提交对照结论：
+`oma` 分支采用 `fdebi-apt-worker` + `oma-apt` 的独立 worker 架构；本仓库继续以 `origin/main` 的进程内 `native/apt_shim` 为基线，不引入第二套求解/事务管线。该决策已固化为 [ADR 0001](adr/0001-libapt-pkg-baseline.md)。逐提交对照结论：
 
 - 已由 main 独立实现、无需移植：`RefCell` 刷新与未认证对话框借用修复、lintian 移除、0.3.0 版本、仓库候选版本与未认证标记、PTY 交互、取消后 SIGKILL 升级、事务串行化、反向依赖预检、装后健康检查。
 - 已从 `oma` 吸收：求解前显式关闭 `APT::Install-Recommends` / `APT::Install-Suggests`，使分析计划与 `dpkg -i` 的实际安装范围一致；打包脚本按 `ldd` 反查 `libapt-pkg` 运行时包名，避免写死发行版相关 SONAME；修正包描述中已过时的“纯 Rust SAT 求解”说明。
