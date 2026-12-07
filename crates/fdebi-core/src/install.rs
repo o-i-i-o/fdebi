@@ -1,4 +1,4 @@
-//! dpkg 执行层(纯 Rust 管道的最后一段:实际写入仍由 dpkg 完成)。
+//! dpkg 执行层(实际写入由 dpkg 完成;求解/索引/下载由 libapt-pkg 完成)。
 //!
 //! 语义:
 //! - 需先卸载的冲突包:`dpkg --auto-deconfigure -r <names>`(源自求解器)
@@ -14,8 +14,9 @@
 //! - 互斥:执行前经 [`lock`] 探测包管理前端是否占锁(dpkg/apt-get/apt 等)
 //!   并等待其结束
 //! - 复核:dpkg 执行前用 [`FileStamp`] 确认本地 deb 未被替换
-//! - 标记:成功后经 [`aptmark`] 补齐 apt 标记(依赖 auto / 本地包 manual),
-//!   对齐 apt 的 autoremove 语义;标记失败仅告警,不影响安装结论
+//! - 标记:成功后经 [`crate::apt`] 重读 dpkg 状态并写入 extended_states
+//!   (依赖 auto / 本地包 manual),对齐 apt 的 autoremove 语义;
+//!   标记失败仅告警,不影响安装结论
 //! - 失败:保留输出尾部并归类([`FailureKind`]),返回 [`InstallReport`]
 //! - 取消:[`CancelHandle`] 标志位 + 对子进程组发 SIGTERM
 
@@ -28,8 +29,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use crate::aptmark;
-use crate::batch::{self, LocalMeta};
+use crate::apt::Apt;
+use crate::batch::{self, LocalMeta, base_name};
 use crate::debfile::DebFile;
 use crate::error::FdebiError;
 use crate::i18n::{gettext, tf};
@@ -272,8 +273,6 @@ pub struct InstallBatch {
     pub local: PathBuf,
     /// 打开 deb 时捕获的指纹;Some 时 dpkg 执行前复核
     pub local_stamp: Option<FileStamp>,
-    /// 打开 deb 时计算的内容哈希;Some 时 dpkg 执行前复核内容
-    pub local_sha256: Option<[u8; 32]>,
     /// 已下载的依赖 deb(download_all 的产物)
     pub dep_debs: Vec<PathBuf>,
     /// 需先卸载的冲突包(求解器给出的 remove 集)
@@ -357,6 +356,7 @@ pub fn install(
     // 失败分类依赖英文输出;守护进程 locale 可能非 C,必须固定
     cmd.env("LC_ALL", "C");
     let outcome = if batch.interactive {
+        ensure_spawn_env(&mut cmd);
         let (code, tail) = pty::run(cmd, progress, cancel, input)?;
         DpkgOutcome { code, tail }
     } else {
@@ -382,7 +382,6 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
     struct Item {
         path: PathBuf,
         name: String,
-        version: String,
         depends: String,
         pre_depends: String,
         provides: String,
@@ -395,7 +394,6 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
                 Item {
                     path: path.clone(),
                     name: field("Package"),
-                    version: field("Version"),
                     depends: field("Depends"),
                     pre_depends: field("Pre-Depends"),
                     provides: field("Provides"),
@@ -404,7 +402,6 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
             Err(_) => Item {
                 path: path.clone(),
                 name: String::new(),
-                version: String::new(),
                 depends: String::new(),
                 pre_depends: String::new(),
                 provides: String::new(),
@@ -416,7 +413,6 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
         .iter()
         .map(|it| LocalMeta {
             name: &it.name,
-            version: &it.version,
             depends: &it.depends,
             pre_depends: &it.pre_depends,
             provides: &it.provides,
@@ -428,7 +424,21 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 成功后补齐 apt 标记;失败降级为输出警告(包已装好,只是 autoremove 语义退化)
+/// 从求解器的 install 集筛出"随包依赖":去掉本地包自身(显式安装)
+pub fn dependency_names(install: &[String], local: &str) -> Vec<String> {
+    let local_base = base_name(local);
+    install
+        .iter()
+        .filter(|key| base_name(key) != local_base)
+        .cloned()
+        .collect()
+}
+
+/// 成功后补齐 apt 标记;失败降级为输出警告(包已装好,只是 autoremove 语义退化)。
+///
+/// 经 libapt-pkg 写 extended_states:dpkg 刚写完 status,这里新开一个
+/// apt 会话重读系统状态(旧会话的缓存还是安装前的快照),把依赖标 auto、
+/// 本地包标 manual,对齐 apt 显式安装语义。
 fn mark_installed(progress: &dyn InstallProgress, cancel: &CancelHandle, batch: &InstallBatch) {
     if batch.auto_mark.is_empty() && batch.local_package.is_empty() {
         return;
@@ -442,7 +452,11 @@ fn mark_installed(progress: &dyn InstallProgress, cancel: &CancelHandle, batch: 
             "Marking dependencies as automatically installed...",
         ));
     }
-    if let Err(e) = aptmark::apply(progress, cancel, &batch.auto_mark, &batch.local_package)
+    let result = Apt::open(&[]).and_then(|mut apt| {
+        apt.build()
+            .and_then(|_| apt.mark(&batch.auto_mark, &batch.local_package))
+    });
+    if let Err(e) = result
         && !matches!(e, FdebiError::Cancelled)
     {
         progress.output_line(&tf(
@@ -510,14 +524,6 @@ fn verify_inputs(batch: &InstallBatch) -> Result<(), FdebiError> {
     {
         return Err(FdebiError::FileChanged(batch.local.clone()));
     }
-    // 内容哈希与打开时一致:即使文件被改写又把 mtime/ctime 恢复,
-    // 也能发现替换
-    if let Some(expected) = batch.local_sha256 {
-        match crate::download::sha256_file(&batch.local) {
-            Ok(got) if got == expected => {}
-            _ => return Err(FdebiError::FileChanged(batch.local.clone())),
-        }
-    }
     for deb in &batch.dep_debs {
         if !deb.exists() {
             return Err(FdebiError::FileChanged(deb.clone()));
@@ -534,11 +540,23 @@ struct DpkgOutcome {
 }
 
 /// 启动(独立进程组)、注册取消句柄、转发输出、等待退出码
+/// dbus 激活的守护进程可能继承极简环境(无 PATH),而 dpkg 依赖 PATH
+/// 查找 dpkg-deb 等组件;缺失时补默认值,已设置时不覆盖
+fn ensure_spawn_env(cmd: &mut Command) {
+    if std::env::var_os("PATH").is_none() {
+        cmd.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+    }
+}
+
 fn run_dpkg(
     mut cmd: Command,
     progress: &dyn InstallProgress,
     cancel: &CancelHandle,
 ) -> Result<DpkgOutcome, FdebiError> {
+    ensure_spawn_env(&mut cmd);
     use std::os::unix::process::CommandExt as _;
     // spawn 前设独立进程组:cancel() 可对整组 SIGTERM(含维护脚本子进程)
     cmd.process_group(0);
@@ -622,7 +640,30 @@ fn forward_lines<R: Read>(reader: R, tx: mpsc::Sender<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FailureKind, FileStamp};
+    use super::{FailureKind, FileStamp, dependency_names};
+
+    #[test]
+    fn local_package_excluded_from_auto_marks() {
+        let install = vec![
+            "myapp".to_string(),
+            "libfoo".to_string(),
+            "libbar:amd64".to_string(),
+        ];
+        assert_eq!(
+            dependency_names(&install, "myapp"),
+            vec!["libfoo".to_string(), "libbar:amd64".to_string()]
+        );
+    }
+
+    #[test]
+    fn same_name_other_arch_stays_manual() {
+        // 本地包自身的键可能带架构后缀;按基名排除
+        let install = vec!["myapp:i386".to_string(), "libfoo".to_string()];
+        assert_eq!(
+            dependency_names(&install, "myapp"),
+            vec!["libfoo".to_string()]
+        );
+    }
 
     #[test]
     fn stamp_detects_replacement_and_removal() {

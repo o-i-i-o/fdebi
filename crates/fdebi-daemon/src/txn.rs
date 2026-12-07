@@ -13,22 +13,19 @@
 //! - InputState(u32 id, bool enabled):交互式安装可应答开关
 //! - Finished(u32 id, bool ok, String detail)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
 
-use fdebi_core::aptmark;
+use fdebi_core::apt::{self, Apt, Prior};
 use fdebi_core::batch::{self, LocalMeta};
-use fdebi_core::download::{self, DownloadProgress};
-use fdebi_core::health;
+use fdebi_core::conffile;
 use fdebi_core::i18n::{gettext, ngettext, tf};
 use fdebi_core::install::{self, CancelHandle, ConfPolicy, FileStamp, InstallBatch};
 use fdebi_core::lock;
 use fdebi_core::pty::InputHandle;
-use fdebi_core::solver::{self, Verdict};
-use fdebi_core::sysstate::SysState;
+use fdebi_core::solver::{DownloadSpec, Verdict};
 use fdebi_core::ui::{AlertKind, InstallProgress, Ui};
 use fdebi_core::{DebFile, FdebiError};
 
@@ -67,23 +64,7 @@ struct Inner {
 
 pub struct Manager {
     inner: Inner,
-    /// SysState 缓存:(status mtime, lists mtime, state);apt_opts 非空时绕过
-    sys_cache: Mutex<Option<(SystemTime, SystemTime, Arc<SysState>)>>,
-    /// 分析内容绑定:(调用进程 pid, 规范化路径) → sha256。
-    /// 安装时复核文件内容与用户看到分析结果时一致,阻断
-    /// “分析 A → 认证期间换成 B → 安装 B”的 TOCTOU。
-    analyzed: Mutex<HashMap<(u32, PathBuf), [u8; 32]>>,
-    /// 分析时展示给用户的未认证包集合:安装时若出现未展示过的
-    /// 未认证包则拒绝,避免索引漂移后静默安装用户未确认的来源
-    analyzed_unauth: Mutex<HashMap<(u32, PathBuf), HashSet<String>>>,
-    /// 全局安装互斥:同一时刻只允许一个 dpkg/卸载事务,
-    /// 避免并发写缓存与状态读取竞争(后续事务排队)
-    install_lock: Mutex<()>,
 }
-
-/// 分析绑定表上限:常驻进程,超出后整体清空(旧记录对应的安装会
-/// 退回仅指纹校验,不影响正确性)
-const MAX_ANALYZED: usize = 256;
 
 impl Manager {
     pub fn new_shared() -> Arc<Self> {
@@ -92,95 +73,15 @@ impl Manager {
                 next_id: AtomicU32::new(1),
                 txns: Mutex::new(HashMap::new()),
             },
-            sys_cache: Mutex::new(None),
-            analyzed: Mutex::new(HashMap::new()),
-            analyzed_unauth: Mutex::new(HashMap::new()),
-            install_lock: Mutex::new(()),
         })
-    }
-
-    /// 取得全局安装槽位:已有事务在跑时排队等待(可取消)。
-    /// 返回 None 表示等待期间被取消。
-    fn lock_install<'a>(
-        &'a self,
-        conn: &zbus::Connection,
-        id: u32,
-        cancel: &CancelHandle,
-    ) -> Option<MutexGuard<'a, ()>> {
-        let mut told = false;
-        loop {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            match self.install_lock.try_lock() {
-                Ok(g) => return Some(g),
-                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-                Err(TryLockError::WouldBlock) => {
-                    if !told {
-                        told = true;
-                        emit(
-                            conn,
-                            "OutputLine",
-                            &(
-                                id,
-                                gettext("Waiting for another package operation to finish..."),
-                            ),
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
-    }
-
-    /// 记录一次分析看到的内容哈希。路径规范化失败(文件已删除等)则跳过。
-    fn remember_analysis(&self, pid: u32, path: &str, hash: [u8; 32]) {
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            return;
-        };
-        let mut map = self.analyzed.lock().unwrap();
-        if map.len() >= MAX_ANALYZED {
-            map.clear();
-        }
-        map.insert((pid, canon), hash);
-    }
-
-    /// 取该调用进程此前分析同一路径时记录的哈希
-    fn analysis_hash(&self, pid: u32, path: &std::path::Path) -> Option<[u8; 32]> {
-        let canon = std::fs::canonicalize(path).ok()?;
-        self.analyzed.lock().unwrap().get(&(pid, canon)).copied()
-    }
-
-    /// 记录分析时展示过的未认证包
-    fn remember_unauth(&self, pid: u32, path: &str, set: &[String]) {
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            return;
-        };
-        let mut map = self.analyzed_unauth.lock().unwrap();
-        if map.len() >= MAX_ANALYZED {
-            map.clear();
-        }
-        map.insert((pid, canon), set.iter().cloned().collect());
-    }
-
-    /// 安装方案中的未认证包是否都在用户分析时看到过
-    fn unauth_confirmed(&self, pid: u32, path: &std::path::Path, needed: &[String]) -> bool {
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        let map = self.analyzed_unauth.lock().unwrap();
-        match map.get(&(pid, canon)) {
-            Some(seen) => needed.iter().all(|n| seen.contains(n)),
-            None => needed.is_empty(),
-        }
     }
 
     fn alloc(&self, cancel: Arc<CancelHandle>, caller: String) -> Option<u32> {
         let mut txns = self.inner.txns.lock().unwrap();
         // 常驻守护进程:优先回收已结束的事务,避免表随运行时长无限增长;
         // 仍在执行的事务不能回收(取消/应答/状态查询还要用它)。
-        // 若表已满且没有任何终态事务可回收,拒绝新事务,避免表与取消
-        // 句柄因请求洪泛而无界增长。
+        // 表满且没有终态事务可回收时拒绝新事务,避免表与取消句柄
+        // 因请求洪泛而无界增长。
         if txns.len() >= MAX_TXNS {
             let (&oldest, _) = txns
                 .iter()
@@ -226,30 +127,6 @@ impl Manager {
         match txns.get(&id) {
             Some(txn) if txn.caller == caller => txn.input.send(line),
             _ => false,
-        }
-    }
-
-    /// 系统状态缓存:dpkg/status 与 lists 目录 mtime 不变时复用
-    fn sys_state(&self, apt_opts: &[String]) -> Result<Arc<SysState>, FdebiError> {
-        if apt_opts.is_empty() {
-            let st_mtime = std::fs::metadata(fdebi_core::sysstate::DPKG_STATUS)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let li_mtime = std::fs::metadata(fdebi_core::sysstate::LISTS_DIR)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let mut cache = self.sys_cache.lock().unwrap();
-            if let Some((st, li, state)) = cache.as_ref()
-                && *st == st_mtime
-                && *li == li_mtime
-            {
-                return Ok(state.clone());
-            }
-            let state = Arc::new(SysState::load(apt_opts)?);
-            *cache = Some((st_mtime, li_mtime, state.clone()));
-            Ok(state)
-        } else {
-            Ok(Arc::new(SysState::load(apt_opts)?))
         }
     }
 }
@@ -302,36 +179,6 @@ fn finalize(conn: &zbus::Connection, txn: &Txn, state: &str, detail: &str, id: u
     emit_finished(conn, id, ok, detail);
 }
 
-/// 在独立线程运行事务体,捕获 panic 并落为失败终态:
-/// 否则求解/解析路径 panic 后线程退出,事务永久停在非终态,GUI 一直等待。
-fn spawn_txn_worker<F>(manager: &Arc<Manager>, conn: zbus::Connection, id: u32, body: F)
-where
-    F: FnOnce(Arc<Txn>) + Send + 'static,
-{
-    let m = manager.clone();
-    std::thread::spawn(move || {
-        let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
-        let Some(txn) = txn else { return };
-        let panic_txn = txn.clone();
-        let panic_conn = conn.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(txn)));
-        if result.is_err() {
-            // panic 可能发生在 finalize 之后:只在仍非终态时补发
-            let state = panic_txn.state.lock().unwrap().0.clone();
-            if state != DONE && state != FAILED && state != CANCELLED {
-                finalize(
-                    &panic_conn,
-                    &panic_txn,
-                    FAILED,
-                    &gettext("internal error"),
-                    id,
-                    false,
-                );
-            }
-        }
-    });
-}
-
 // ---------------------------------------------------------------------------
 // 事务启动(D-Bus 方法调用入口)
 // ---------------------------------------------------------------------------
@@ -343,8 +190,6 @@ struct InstallRequest {
     apt_opts: Vec<String>,
     conf_policy: ConfPolicy,
     caller: String,
-    /// 发起进程 pid:用于绑定分析时记录的内容哈希
-    caller_pid: Option<u32>,
 }
 
 pub fn start_install(
@@ -354,21 +199,21 @@ pub fn start_install(
     apt_opts: Vec<String>,
     conf_policy: String,
     caller: String,
-    caller_pid: Option<u32>,
 ) -> Option<u32> {
     let cancel = Arc::new(CancelHandle::new());
     let id = manager.alloc(cancel.clone(), caller.clone())?;
     let m = manager.clone();
-    let conn2 = conn.clone();
+    let conn = conn.clone();
     let req = InstallRequest {
         paths,
         apt_opts,
         conf_policy: ConfPolicy::from_arg(&conf_policy),
         caller,
-        caller_pid,
     };
-    spawn_txn_worker(manager, conn.clone(), id, move |txn| {
-        run_install(&m, &conn2, &txn, id, &req);
+    std::thread::spawn(move || {
+        let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
+        let Some(txn) = txn else { return };
+        run_install(&m, &conn, &txn, id, &req);
     });
     Some(id)
 }
@@ -382,81 +227,59 @@ pub fn start_remove(
     let cancel = Arc::new(CancelHandle::new());
     let id = manager.alloc(cancel.clone(), caller.clone())?;
     let m = manager.clone();
-    let conn2 = conn.clone();
-    spawn_txn_worker(manager, conn.clone(), id, move |txn| {
-        run_remove(&m, &conn2, &txn, id, &name, &caller);
+    let conn = conn.clone();
+    std::thread::spawn(move || {
+        let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
+        let Some(txn) = txn else { return };
+        run_remove(&m, &conn, &txn, id, &name, &caller);
     });
     Some(id)
 }
 
-/// 打开成功的本地 deb:解析结果、内容哈希、打开时指纹
-type OpenedDeb = (DebFile, [u8; 32], FileStamp);
-
 /// 打开一个待分析/安装的本地文件:拒绝 FIFO/设备等非普通文件,避免被诱导
-/// 在打开时阻塞;其余打开错误转成用户可见文案。同一 fd 上完成
-/// “普通文件校验 + 内容哈希 + 解析”,避免路径在多次 open/stat 之间被替换。
-fn open_item(path: &str) -> Result<OpenedDeb, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        // FIFO 的 open 立即返回,再由 metadata 拒绝,避免阻塞
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
+/// 在打开时阻塞;其余打开错误转成用户可见文案。
+fn open_item(path: &str) -> Result<DebFile, String> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Err(gettext("not a regular file"));
     }
-    let stamp = FileStamp::from_metadata(&meta);
-    let hash = download::sha256_reader(file.try_clone().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let deb = DebFile::from_file(PathBuf::from(path), file).map_err(|e| e.to_string())?;
-    Ok((deb, hash, stamp))
+    DebFile::open(path).map_err(|e| e.to_string())
 }
 
-/// deb 的 apt 键(键派生规则与 solver/conffile 一致)
-fn deb_key(sys: &SysState, deb: &DebFile) -> String {
-    let name = deb.field_trimmed("Package").unwrap_or("");
-    let arch = deb.field_trimmed("Architecture").unwrap_or("all");
-    if arch == "all" || arch == sys.native_arch {
-        name.to_string()
-    } else {
-        format!("{name}:{arch}")
-    }
+/// deb 的 apt 键(键派生规则与 conffile 一致:外部架构带 :arch)
+fn deb_key(apt: &Apt, deb: &DebFile) -> String {
+    apt.key_for(deb)
 }
 
 /// deb 的已安装版本(未安装为空串)
-fn installed_version_of(sys: &SysState, deb: &DebFile) -> String {
-    sys.installed_version(&deb_key(sys, deb))
+fn installed_version_of(apt: &Apt, deb: &DebFile) -> String {
+    apt.installed_version(&deb_key(apt, deb))
         .unwrap_or_default()
-        .to_string()
 }
 
 /// deb 在软件源中的最高候选版本(源中没有该包为空串)
-fn repo_version_of(sys: &SysState, deb: &DebFile) -> String {
-    sys.candidate_version(&deb_key(sys, deb))
-        .unwrap_or_default()
-        .to_string()
+fn repo_version_of(apt: &Apt, deb: &DebFile) -> String {
+    apt.repo_version(&deb_key(apt, deb)).unwrap_or_default()
 }
 
-fn conffile_conflicts_of(sys: &SysState, deb: &DebFile) -> Vec<(String, String)> {
-    fdebi_core::conffile::conflicts(deb, sys)
+fn conffile_conflicts_of(apt: &Apt, deb: &DebFile) -> Vec<(String, String)> {
+    let records = apt.conffiles(&deb_key(apt, deb)).unwrap_or_default();
+    conffile::conflicts(deb, &records)
         .into_iter()
         .map(|c| (c.package, c.path))
         .collect()
 }
 
-/// 求解结论 → D-Bus 分析结果(批量路径直接复用 resolve_batch 的结论)
+/// 求解结论 → D-Bus 分析结果(批量路径直接复用逐包求解的结论)
 fn result_from_verdict(
-    sys: &SysState,
+    apt: &Apt,
     deb: &DebFile,
     verdict: Verdict,
     broken: &[String],
     apt_stale: bool,
 ) -> fdebi_core::AnalyzeResult {
-    let installed_version = installed_version_of(sys, deb);
-    let repo_version = repo_version_of(sys, deb);
-    let conffile_conflicts = conffile_conflicts_of(sys, deb);
+    let installed_version = installed_version_of(apt, deb);
+    let repo_version = repo_version_of(apt, deb);
+    let conffile_conflicts = conffile_conflicts_of(apt, deb);
     let broken = broken.to_vec();
     match verdict {
         Verdict::Installable(res) => (
@@ -497,9 +320,23 @@ fn result_from_verdict(
     }
 }
 
-/// 系统异常包快照;查询失败不阻断分析(按无异常处理)
-fn broken_snapshot() -> Vec<String> {
-    health::broken_packages().unwrap_or_default()
+/// 系统异常包快照;查询失败不阻断分析(按无异常处理)。
+/// 每次新建 apt 会话重读 dpkg 状态(旧会话缓存可能是安装前的快照)。
+fn broken_snapshot(apt_opts: &[String]) -> Vec<String> {
+    Apt::open(apt_opts)
+        .and_then(|mut apt| apt.build().and_then(|_| apt.broken()))
+        .unwrap_or_default()
+}
+
+/// 单文件分析的结论组装
+fn analyze_deb(
+    apt: &mut Apt,
+    deb: &DebFile,
+    apt_stale: bool,
+) -> Result<fdebi_core::AnalyzeResult, FdebiError> {
+    let broken = apt.broken()?;
+    let verdict = apt.solve(deb, &[])?;
+    Ok(result_from_verdict(apt, deb, verdict, &broken, apt_stale))
 }
 
 /// 只读分析(D-Bus 方法内同步执行,重活放独立线程避免阻塞总线任务)
@@ -507,69 +344,86 @@ pub fn analyze(
     manager: &Arc<Manager>,
     path: &str,
     apt_opts: &[String],
-    caller_pid: Option<u32>,
 ) -> Result<fdebi_core::AnalyzeResult, String> {
-    // 只读免授权:先校验并打开文件,再加载系统状态
-    let (deb, hash, _) = open_item(path)?;
-    if let Some(pid) = caller_pid {
-        manager.remember_analysis(pid, path, hash);
-    }
-    let sys = manager.sys_state(apt_opts).map_err(|e| e.to_string())?;
-    let apt_stale = fdebi_core::sysstate::lists_stale(apt_opts);
-    let verdict = solver::resolve(&sys, &deb).map_err(|e| e.to_string())?;
-    // 记录展示给用户的未认证包集合,安装时据此确认
-    if let Some(pid) = caller_pid
-        && let Verdict::Installable(r) = &verdict
-    {
-        manager.remember_unauth(pid, path, &r.changes.unauthenticated);
-    }
-    Ok(result_from_verdict(
-        &sys,
-        &deb,
-        verdict,
-        &broken_snapshot(),
-        apt_stale,
-    ))
+    // 只读免授权:先校验并打开文件,再构建 apt 缓存
+    let deb = open_item(path)?;
+    let _ = manager;
+    let mut apt = Apt::with_debs(apt_opts, &[PathBuf::from(path)]).map_err(|e| e.to_string())?;
+    let apt_stale = apt::lists_stale(apt_opts);
+    analyze_deb(&mut apt, &deb, apt_stale).map_err(|e| e.to_string())
 }
 
 /// 卸载前反向依赖预检:返回 [(受影响包, 依赖组)];只读,无需授权
 pub fn check_removal(manager: &Arc<Manager>, name: &str) -> Result<Vec<(String, String)>, String> {
-    let sys = manager.sys_state(&[]).map_err(|e| e.to_string())?;
-    Ok(solver::reverse_dependents(&sys, &[name.to_string()])
-        .into_iter()
-        .map(|r| (r.package, r.requires))
-        .collect())
+    let _ = manager;
+    let mut apt = Apt::open(&[]).map_err(|e| e.to_string())?;
+    apt.build().map_err(|e| e.to_string())?;
+    apt.reverse_deps(name).map_err(|e| e.to_string())
 }
 
-/// 批量只读分析:一次加载系统状态,按批内依赖顺序求解,并把前面已判定
-/// 可安装的本地包作为后续包的已安装上下文(A 依赖同批 B 时 A 不再误判)。
+/// 批量只读分析:一次 apt 会话加载全部本地包(volatile 源),按批内依赖
+/// 顺序求解,并把前面已判定可安装的本地包作为后续包的求解上下文
+/// (A 依赖同批 B 时 A 不再误判)。
 ///
 /// 返回值与 `paths` 一一对应;单个文件打开失败只影响该项。
 pub fn analyze_batch(
     manager: &Arc<Manager>,
     paths: &[String],
     apt_opts: &[String],
-    caller_pid: Option<u32>,
 ) -> Result<Vec<fdebi_core::AnalyzeItem>, String> {
-    let sys = manager.sys_state(apt_opts).map_err(|e| e.to_string())?;
-    let broken = broken_snapshot();
-    let apt_stale = fdebi_core::sysstate::lists_stale(apt_opts);
+    let _ = manager;
+    let broken = broken_snapshot(apt_opts);
+    let apt_stale = apt::lists_stale(apt_opts);
 
     // 先打开全部文件:打开失败逐项报告,不阻塞其余包的批内求解
-    let opened: Vec<Result<OpenedDeb, String>> = paths.iter().map(|p| open_item(p)).collect();
-    // 记录每个成功打开文件的内容哈希(与解析所用 fd 一致)
-    if let Some(pid) = caller_pid {
-        for (path, item) in paths.iter().zip(opened.iter()) {
-            if let Ok((_, hash, _)) = item {
-                manager.remember_analysis(pid, path, *hash);
+    let opened: Vec<Result<DebFile, String>> = paths.iter().map(|p| open_item(p)).collect();
+    let opened_paths: Vec<PathBuf> = opened
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|deb| deb.path().to_path_buf())
+        .collect();
+    let mut apt = Apt::with_debs(apt_opts, &opened_paths).map_err(|e| e.to_string())?;
+
+    // 按批内依赖顺序求解;前面已判定可安装的包进入后续包的求解上下文
+    let debs: Vec<&DebFile> = opened.iter().filter_map(|r| r.as_ref().ok()).collect();
+    let metas: Vec<LocalMeta<'_>> = debs
+        .iter()
+        .map(|deb| {
+            let field = |name: &str| deb.field_trimmed(name).unwrap_or("");
+            LocalMeta {
+                name: field("Package"),
+                depends: field("Depends"),
+                pre_depends: field("Pre-Depends"),
+                provides: field("Provides"),
             }
+        })
+        .collect();
+    let order = batch::order_by_dependencies(&metas);
+
+    let mut verdicts: Vec<Option<Result<Verdict, FdebiError>>> =
+        (0..debs.len()).map(|_| None).collect();
+    let mut priors: Vec<Prior> = Vec::new();
+    for &idx in &order {
+        let deb = debs[idx];
+        match apt.solve(deb, &priors) {
+            Ok(v @ Verdict::Installable(_)) => {
+                // 打开成功的项与 opened_paths 顺序一致
+                priors.push(Prior {
+                    key: apt.key_for(deb),
+                    version: deb.field_trimmed("Version").unwrap_or("").to_string(),
+                    arch: deb
+                        .field_trimmed("Architecture")
+                        .unwrap_or("all")
+                        .to_string(),
+                    path: deb.path().to_string_lossy().into_owned(),
+                });
+                verdicts[idx] = Some(Ok(v));
+            }
+            Ok(v) => verdicts[idx] = Some(Ok(v)),
+            Err(e) => verdicts[idx] = Some(Err(e)),
         }
     }
-    let debs: Vec<&DebFile> = opened
-        .iter()
-        .filter_map(|r| r.as_ref().ok().map(|(deb, _, _)| deb))
-        .collect();
-    let mut verdicts = solver::resolve_batch(&sys, &debs).into_iter();
+    let mut verdicts = verdicts.into_iter();
 
     let mut out: Vec<fdebi_core::AnalyzeItem> = Vec::with_capacity(paths.len());
     for (path, opened) in paths.iter().zip(opened.iter()) {
@@ -587,8 +441,8 @@ pub fn analyze_batch(
                 Vec::new(),
                 apt_stale,
             ),
-            Ok((deb, _, _)) => {
-                // 打开成功的项与 resolve_batch 输入顺序一致
+            Ok(deb) => {
+                // 打开成功的项与求解顺序一一对应
                 let (
                     installable,
                     failure,
@@ -601,36 +455,29 @@ pub fn analyze_batch(
                     conflicts,
                     item_apt_stale,
                 ) = match verdicts.next() {
-                    Some(Ok(v)) => {
-                        if let Some(pid) = caller_pid
-                            && let Verdict::Installable(r) = &v
-                        {
-                            manager.remember_unauth(pid, path, &r.changes.unauthenticated);
-                        }
-                        result_from_verdict(&sys, deb, v, &broken, apt_stale)
-                    }
-                    Some(Err(e)) => (
+                    Some(Some(Ok(v))) => result_from_verdict(&apt, deb, v, &broken, apt_stale),
+                    Some(Some(Err(e))) => (
                         false,
                         e.to_string(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
-                        installed_version_of(&sys, deb),
-                        repo_version_of(&sys, deb),
+                        installed_version_of(&apt, deb),
+                        repo_version_of(&apt, deb),
                         broken.clone(),
-                        conffile_conflicts_of(&sys, deb),
+                        conffile_conflicts_of(&apt, deb),
                         apt_stale,
                     ),
-                    None => (
+                    _ => (
                         false,
                         gettext("internal error: missing analysis result"),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
-                        installed_version_of(&sys, deb),
-                        repo_version_of(&sys, deb),
+                        installed_version_of(&apt, deb),
+                        repo_version_of(&apt, deb),
                         broken.clone(),
-                        conffile_conflicts_of(&sys, deb),
+                        conffile_conflicts_of(&apt, deb),
                         apt_stale,
                     ),
                 };
@@ -667,8 +514,6 @@ struct BatchItem {
     name: String,
     /// 打开时捕获的指纹(dpkg 执行前复核)
     stamp: Option<FileStamp>,
-    /// 打开时计算的内容哈希(下载/授权期间复核)
-    hash: Option<[u8; 32]>,
     deb: Option<DebFile>,
     open_error: Option<String>,
 }
@@ -682,9 +527,7 @@ impl BatchItem {
             .unwrap_or_else(|| path.to_string());
         Self {
             path_str: path.to_string(),
-            // 指纹在 open 时由同一 fd 的元数据填充,避免 open/stat 竞态
-            stamp: None,
-            hash: None,
+            stamp: FileStamp::capture(&path_buf).ok(),
             path: path_buf,
             name,
             deb: None,
@@ -712,7 +555,7 @@ fn installed_summary(installed: usize, total: usize) -> String {
 }
 
 fn run_install(
-    manager: &Arc<Manager>,
+    _manager: &Arc<Manager>,
     conn: &zbus::Connection,
     txn: &Arc<Txn>,
     id: u32,
@@ -723,7 +566,6 @@ fn run_install(
         apt_opts,
         conf_policy,
         caller,
-        caller_pid,
     } = req;
     let total = paths.len();
     emit(conn, "TransactionEvent", &(id, ANALYZING.to_string()));
@@ -770,45 +612,23 @@ fn run_install(
         return;
     }
 
-    // 全局互斥:同一时刻只允许一个安装/卸载事务进入 dpkg,
-    // 避免并发写缓存与读取半完成状态
-    let _install_slot = match manager.lock_install(conn, id, &txn.cancel) {
-        Some(g) => g,
-        None => {
-            finalize(
-                conn,
-                txn,
-                CANCELLED,
-                &installed_summary(0, total),
-                id,
-                false,
-            );
-            return;
-        }
-    };
-
-    // 2. 打开全部本地 deb:打开失败项逐包上报,不阻塞其余包。
-    //    若该调用者此前分析过同一路径,要求内容哈希一致:用户在授权
-    //    窗口看到的分析结果必须对应即将安装的内容。
+    // 2. 打开全部本地 deb:打开失败项逐包上报,不阻塞其余包
     let mut items: Vec<BatchItem> = paths.iter().map(|p| BatchItem::new(p)).collect();
     for item in &mut items {
-        let expected = caller_pid.and_then(|pid| manager.analysis_hash(pid, &item.path));
-        match open_item(&item.path_str) {
-            Ok((deb, hash, stamp)) => {
-                if let Some(expected) = expected
-                    && expected != hash
-                {
-                    item.open_error = Some(gettext("file changed since analysis"));
-                    continue;
-                }
+        // 目录/FIFO/设备等非普通文件:open 会阻塞或无意义,直接拒绝。
+        // stat 失败(不存在等)交给 DebFile::open 产生带路径的错误信息。
+        if std::fs::metadata(&item.path).is_ok_and(|m| !m.is_file()) {
+            item.open_error = Some(gettext("not a regular file"));
+            continue;
+        }
+        match DebFile::open(&item.path) {
+            Ok(deb) => {
                 if let Some(name) = deb.field_trimmed("Package") {
                     item.name = name.to_string();
                 }
-                item.stamp = Some(stamp);
-                item.hash = Some(hash);
                 item.deb = Some(deb);
             }
-            Err(e) => item.open_error = Some(e),
+            Err(e) => item.open_error = Some(e.to_string()),
         }
     }
 
@@ -828,7 +648,6 @@ fn run_install(
             };
             LocalMeta {
                 name: field("Package"),
-                version: field("Version"),
                 depends: field("Depends"),
                 pre_depends: field("Pre-Depends"),
                 provides: field("Provides"),
@@ -841,7 +660,7 @@ fn run_install(
     let mut failures: Vec<String> = Vec::new();
     // 安装前健康快照:装后只报告本次事务新增的异常包(避免把用户
     // 本来就存在的未配置包算到 fdebi 头上)
-    let broken_before = broken_snapshot();
+    let broken_before = broken_snapshot(apt_opts);
 
     for (step, &idx) in order.iter().enumerate() {
         if txn.cancel.is_cancelled() {
@@ -854,16 +673,6 @@ fn run_install(
                 false,
             );
             return;
-        }
-        // 上一包下载失败后状态会停留在 downloading;进入下一包时恢复
-        // installing,避免无下载的后续包整个安装期间 GUI 都显示下载中
-        {
-            let mut state = txn.state.lock().unwrap();
-            if state.0 != INSTALLING {
-                *state = (INSTALLING.to_string(), String::new());
-                drop(state);
-                emit(conn, "TransactionEvent", &(id, INSTALLING.to_string()));
-            }
         }
         let item = &items[idx];
 
@@ -908,15 +717,15 @@ fn run_install(
             return;
         }
 
-        // 每包重读系统状态:上一包可能改变了已装集合
-        let sys = match manager.sys_state(apt_opts) {
-            Ok(s) => s,
+        // 每包新建 apt 会话:上一包可能改变了已装集合,旧缓存已失效
+        let mut apt = match Apt::with_debs(apt_opts, std::slice::from_ref(&item.path)) {
+            Ok(a) => a,
             Err(e) => {
                 finalize(conn, txn, FAILED, &e.to_string(), id, false);
                 return;
             }
         };
-        let resolution = match solver::resolve(&sys, deb) {
+        let resolution = match apt.solve(deb, &[]) {
             Ok(Verdict::Installable(r)) => r,
             Ok(Verdict::Uninstallable(failure)) => {
                 emit_package(conn, id, item, "failed", &failure);
@@ -931,134 +740,62 @@ fn run_install(
             }
         };
 
-        if !resolution.downloads.is_empty() {
+        let dep_debs = if !resolution.downloads.is_empty() {
             *txn.state.lock().unwrap() = (DOWNLOADING.to_string(), String::new());
             emit(conn, "TransactionEvent", &(id, DOWNLOADING.to_string()));
             let dp = TxnProgress {
                 id,
                 conn: conn.clone(),
             };
-            if let Err(e) = download::download_all(&resolution.downloads, &dp, &txn.cancel) {
-                if matches!(e, FdebiError::Cancelled) {
-                    finalize(
-                        conn,
-                        txn,
-                        CANCELLED,
-                        &installed_summary(installed, total),
-                        id,
-                        false,
-                    );
-                    return;
-                }
-                let detail = e.to_string();
-                emit_package(conn, id, item, "failed", &detail);
-                failures.push(format!("{}: {detail}", item.name));
-                continue;
-            }
+            let result = fetch_all(&mut apt, &resolution.downloads, &dp, &txn.cancel);
             *txn.state.lock().unwrap() = (INSTALLING.to_string(), String::new());
             emit(conn, "TransactionEvent", &(id, INSTALLING.to_string()));
-        }
-
-        // 下载可能持续很久且期间不持锁:执行前复核本地文件未变,并重新
-        // 读取系统状态/求解。否则可能把期间被升级的依赖降级,或按已失效的
-        // remove 集误卸载。
-        if let Some(expected) = item.hash
-            && download::sha256_file(&item.path).ok() != Some(expected)
-        {
-            let detail = gettext("file changed since analysis");
-            emit_package(conn, id, item, "failed", &detail);
-            failures.push(format!("{}: {detail}", item.name));
-            continue;
-        }
-        let sys = match manager.sys_state(apt_opts) {
-            Ok(s) => s,
-            Err(e) => {
-                finalize(conn, txn, FAILED, &e.to_string(), id, false);
-                return;
-            }
-        };
-        let resolution = match solver::resolve(&sys, deb) {
-            Ok(Verdict::Installable(r)) => r,
-            Ok(Verdict::Uninstallable(failure)) => {
-                emit_package(conn, id, item, "failed", &failure);
-                failures.push(format!("{}: {failure}", item.name));
-                continue;
-            }
-            Err(e) => {
-                let detail = e.to_string();
-                emit_package(conn, id, item, "failed", &detail);
-                failures.push(format!("{}: {detail}", item.name));
-                continue;
-            }
-        };
-        if !resolution.downloads.is_empty() {
-            let dp = TxnProgress {
-                id,
-                conn: conn.clone(),
-            };
-            if let Err(e) = download::download_all(&resolution.downloads, &dp, &txn.cancel) {
-                if matches!(e, FdebiError::Cancelled) {
-                    finalize(
-                        conn,
-                        txn,
-                        CANCELLED,
-                        &installed_summary(installed, total),
-                        id,
-                        false,
-                    );
-                    return;
+            match result {
+                Ok(paths) => paths,
+                Err(e) => {
+                    if matches!(e, FdebiError::Cancelled) {
+                        finalize(
+                            conn,
+                            txn,
+                            CANCELLED,
+                            &installed_summary(installed, total),
+                            id,
+                            false,
+                        );
+                        return;
+                    }
+                    let detail = e.to_string();
+                    emit_package(conn, id, item, "failed", &detail);
+                    failures.push(format!("{}: {detail}", item.name));
+                    continue;
                 }
-                let detail = e.to_string();
-                emit_package(conn, id, item, "failed", &detail);
-                failures.push(format!("{}: {detail}", item.name));
-                continue;
             }
-        }
-
-        // 未认证包必须已在分析阶段展示给用户(索引漂移后不能静默新增)
-        if !resolution.changes.unauthenticated.is_empty() {
-            let confirmed = caller_pid.is_some_and(|pid| {
-                manager.unauth_confirmed(pid, &item.path, &resolution.changes.unauthenticated)
-            });
-            if !confirmed {
-                let detail = gettext("unauthenticated packages were not confirmed during analysis");
-                emit_package(conn, id, item, "failed", &detail);
-                failures.push(format!("{}: {detail}", item.name));
-                continue;
-            }
-        }
+        } else {
+            Vec::new()
+        };
 
         // 本地包的 apt 键:外部架构带 :arch(与 extended_states 的键一致)
-        let local_key = {
-            let arch = deb.field_trimmed("Architecture").unwrap_or("");
-            if arch.is_empty() || arch == "all" || arch == sys.native_arch {
-                item.name.clone()
-            } else {
-                format!("{}:{}", item.name, arch)
-            }
-        };
+        let local_key = apt.key_for(deb);
         // debconf 模板检测:本地包或任一依赖携带 templates → 交互式(PTY)
         let interactive = deb_has_templates(deb)
-            || resolution
-                .downloads
+            || dep_debs
                 .iter()
-                .any(|d| DebFile::open(&d.dest).is_ok_and(|dep| deb_has_templates(&dep)));
+                .any(|p| DebFile::open(p).is_ok_and(|dep| deb_has_templates(&dep)));
         let batch = InstallBatch {
             local: item.path.clone(),
             local_stamp: item.stamp,
-            local_sha256: item.hash,
-            dep_debs: resolution
-                .downloads
-                .iter()
-                .map(|d| d.dest.clone())
-                .collect(),
+            dep_debs,
             remove: resolution.changes.remove.clone(),
             conf_policy: *conf_policy,
             // 依赖标记对齐 apt:只把本次新装的依赖标为 auto(升级已装包
             // 不改动其手动标记),本地包标为 manual
-            auto_mark: aptmark::dependency_names(&resolution.changes.install, &local_key)
+            auto_mark: install::dependency_names(&resolution.changes.install, &local_key)
                 .into_iter()
-                .filter(|key| sys.installed_version(key).is_none())
+                .filter(|key| {
+                    apt.installed_version(key)
+                        .map(|v| v.is_empty())
+                        .unwrap_or(false)
+                })
                 .collect(),
             local_package: local_key,
             interactive,
@@ -1071,6 +808,8 @@ fn run_install(
             id,
             conn: conn.clone(),
         };
+        // install 内部 mark_installed 会新开 apt 会话(install.rs),须先释放本会话
+        drop(apt);
         match install::install(&ui, &progress, &txn.cancel, &txn.input, &batch) {
             Ok(report) if report.code == 0 => {
                 installed += 1;
@@ -1102,7 +841,7 @@ fn run_install(
 
     // 4. 装后健康检查:dpkg 退出码为 0 也可能留下未配置的依赖方
     //    (例如 Provides 丢失或 Postinst 依赖未满足)。只报告新增问题。
-    let broken_after = broken_snapshot();
+    let broken_after = broken_snapshot(apt_opts);
     let new_broken: Vec<&str> = broken_after
         .iter()
         .filter(|p| !broken_before.contains(p))
@@ -1131,6 +870,7 @@ fn run_remove(
     name: &str,
     caller: &str,
 ) {
+    let _ = manager;
     *txn.state.lock().unwrap() = (WAITING_AUTH.to_string(), String::new());
     emit(conn, "TransactionEvent", &(id, WAITING_AUTH.to_string()));
     let auth = async_io::block_on(polkit::check_authorized(
@@ -1156,14 +896,6 @@ fn run_remove(
             return;
         }
     }
-    // 与安装共用全局互斥,避免卸载与安装并发
-    let _install_slot = match manager.lock_install(conn, id, &txn.cancel) {
-        Some(g) => g,
-        None => {
-            finalize(conn, txn, CANCELLED, "", id, false);
-            return;
-        }
-    };
     *txn.state.lock().unwrap() = (INSTALLING.to_string(), String::new());
     emit(conn, "TransactionEvent", &(id, INSTALLING.to_string()));
     let ui = TxnUi {
@@ -1210,18 +942,22 @@ impl InstallProgress for TxnProgress {
     }
 }
 
-impl DownloadProgress for TxnProgress {
-    fn item_start(&self, name: &str, idx: usize, total: usize) {
+/// 仓库归档下载进度(apt 获取回调 → D-Bus 进度信号)
+impl TxnProgress {
+    fn fetch_start(&self, name: &str, idx: usize, total: usize) {
         emit_progress(
             &self.conn,
             self.id,
             -1.0,
-            &tf("Fetching file {0} of {1}", &[name, &total.to_string()]),
+            &tf(
+                "Fetching file {0} of {1}",
+                &[&idx.to_string(), &total.to_string()],
+            ),
         );
-        let _ = idx;
+        let _ = name;
     }
 
-    fn item_progress(&self, name: &str, received: u64, size: u64) {
+    fn fetch_progress(&self, name: &str, received: u64, size: u64) {
         let percent = if size > 0 {
             received as f64 * 100.0 / size as f64
         } else {
@@ -1230,7 +966,32 @@ impl DownloadProgress for TxnProgress {
         emit_progress(&self.conn, self.id, percent, name);
     }
 
-    fn item_done(&self, _name: &str) {}
+    fn fetch_done(&self, _name: &str) {}
+}
+
+/// 下载全部仓库依赖(逐项回调进度);返回本地归档路径
+fn fetch_all(
+    apt: &mut Apt,
+    downloads: &[DownloadSpec],
+    progress: &TxnProgress,
+    cancel: &CancelHandle,
+) -> Result<Vec<PathBuf>, FdebiError> {
+    let total = downloads.len();
+    let mut paths = Vec::with_capacity(total);
+    for (idx, spec) in downloads.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(FdebiError::Cancelled);
+        }
+        progress.fetch_start(&spec.name, idx + 1, total);
+        let name = spec.name.clone();
+        let path = apt.fetch(&spec.name, &spec.version, |received, size| {
+            progress.fetch_progress(&name, received, size);
+            cancel.is_cancelled()
+        })?;
+        progress.fetch_done(&spec.name);
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 /// 守护进程无交互界面:告警转为输出行;确认类回调一律拒绝
@@ -1293,7 +1054,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        // 全部仍在执行:表满时拒绝新事务,进行中的事务不被回收
+        // 全部仍在执行:表满且无终态事务可回收时拒绝新事务
         assert!(
             m.alloc(Arc::new(CancelHandle::new()), ":1.1".to_string())
                 .is_none()
@@ -1309,36 +1070,10 @@ mod tests {
             .state
             .lock()
             .unwrap() = (DONE.to_string(), String::new());
-        assert!(
-            m.alloc(Arc::new(CancelHandle::new()), ":1.1".to_string())
-                .is_some()
-        );
+        let _ = m
+            .alloc(Arc::new(CancelHandle::new()), ":1.1".to_string())
+            .unwrap();
         assert!(m.status(ids[0], ":1.1").is_none());
         assert!(m.status(ids[1], ":1.1").is_some());
-    }
-
-    /// 分析→安装内容绑定:同一 pid 同一路径记录哈希,不同 pid 互不可见
-    #[test]
-    fn analysis_hash_is_bound_to_pid_and_path() {
-        let m = Manager::new_shared();
-        let path = std::env::temp_dir().join(format!("fdebi-bind-{}.deb", std::process::id()));
-        std::fs::write(&path, b"content-a").unwrap();
-        let p = path.to_string_lossy().into_owned();
-        let hash_a = download::sha256_file(&path).unwrap();
-        m.remember_analysis(1000, &p, hash_a);
-
-        assert_eq!(m.analysis_hash(1000, &path), Some(hash_a));
-        // 不同进程不能复用他人的分析记录
-        assert_eq!(m.analysis_hash(2000, &path), None);
-
-        // 内容被替换后哈希不同:安装侧应能发现
-        std::fs::write(&path, b"content-b").unwrap();
-        let hash_b = download::sha256_file(&path).unwrap();
-        assert_ne!(hash_a, hash_b);
-
-        // 同一 pid 重新分析会覆盖为最新内容
-        m.remember_analysis(1000, &p, hash_b);
-        assert_eq!(m.analysis_hash(1000, &path), Some(hash_b));
-        let _ = std::fs::remove_file(&path);
     }
 }

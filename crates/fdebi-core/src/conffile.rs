@@ -12,9 +12,9 @@
 use std::io::Read;
 use std::path::{Component, Path};
 
-use crate::debfile::DebFile;
-use crate::sysstate::SysState;
 use md5::{Digest, Md5};
+
+use crate::debfile::DebFile;
 
 /// 读取磁盘上的 conffile:只接受绝对路径、无 `..`、普通文件;
 /// 拒绝符号链接/FIFO/设备并限制大小,避免免授权分析被拖入
@@ -54,20 +54,14 @@ pub struct ConffileConflict {
 ///
 /// 包未安装时同样检查:全新安装/升级新增的 conffile 若在磁盘上已存在
 /// 且与包内容不同,dpkg 仍会提示,而无 tty 下会因 EOF 失败。
-pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
+///
+/// `installed_conffiles` 为已装版本的 Conffiles 记录 `(path, md5)`,
+/// 来自 [`crate::apt::Apt::conffiles`](调用方按 deb 的 apt 键查询)。
+pub fn conflicts(deb: &DebFile, installed_conffiles: &[(String, String)]) -> Vec<ConffileConflict> {
     let pkg = deb.field_trimmed("Package").unwrap_or("").to_string();
     if pkg.is_empty() {
         return Vec::new();
     }
-    let arch = deb.field_trimmed("Architecture").unwrap_or("all");
-    let key = if arch == "all" || arch == sys.native_arch {
-        pkg.clone()
-    } else {
-        format!("{pkg}:{arch}")
-    };
-    // 精确按 key 查找,避免多架构系统上裸名索引指向另一架构的已装包。
-    // 未安装时 installed 为 None,recorded 随之为 None。
-    let installed = sys.installed.iter().find(|p| p.key == key);
 
     let Ok(shipped) = deb.conffiles() else {
         return Vec::new();
@@ -75,13 +69,13 @@ pub fn conflicts(deb: &DebFile, sys: &SysState) -> Vec<ConffileConflict> {
     let mut out = Vec::new();
     for path in shipped {
         let member = path.trim_start_matches('/');
-        // 包未携带该成员:dpkg 会忽略此 conffile 声明,不预检
-        let Some(content) = deb.data_content(member).ok().flatten() else {
+        let Ok(content) = deb.data_content(member) else {
             continue;
         };
         let disk = read_conffile_disk(&path);
-        let recorded = installed
-            .and_then(|p| p.conffiles.iter().find(|(q, _)| q == &path))
+        let recorded = installed_conffiles
+            .iter()
+            .find(|(p, _)| p == &path)
             .map(|(_, h)| h.as_str());
         if is_conflict(disk.as_deref(), &content, recorded) {
             out.push(ConffileConflict {

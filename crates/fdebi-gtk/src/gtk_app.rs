@@ -98,11 +98,8 @@ impl Ui for GtkUi {
         dlg.present();
         loop {
             glib::MainContext::default().iteration(true);
-            match rx.try_recv() {
-                Ok(v) => return Ok(v),
-                // 对话框被销毁而未触发 response:视为取消,避免死循环
-                Err(std_mpsc::TryRecvError::Disconnected) => return Ok(false),
-                Err(std_mpsc::TryRecvError::Empty) => {}
+            if let Ok(v) = rx.try_recv() {
+                return Ok(v);
             }
         }
     }
@@ -210,9 +207,18 @@ trait Fdebi {
     fn check_removal(&self, name: &str) -> zbus::Result<Vec<(String, String)>>;
 }
 
-/// 系统总线连接(事务与信号须在同一连接上:信号按唯一名投递)
-async fn daemon() -> Result<zbus::Connection, String> {
-    zbus::Connection::system().await.map_err(|e| e.to_string())
+/// 系统总线连接(事务与信号须在同一连接上:信号按唯一名投递)。
+/// 缓存在主窗口:GUI 的每次分析/预检/事务复用同一条连接,
+/// 连接随主窗口存活,事务期间的 Polkit 调用者解析也因此稳定
+async fn daemon(gui: &MainWindow) -> Result<zbus::Connection, String> {
+    if let Some(conn) = gui.bus.borrow().as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| e.to_string())?;
+    *gui.bus.borrow_mut() = Some(conn.clone());
+    Ok(conn)
 }
 
 /// D-Bus 分析结果 → GUI 内部结构
@@ -256,8 +262,12 @@ fn analysis_from_result(result: fdebi_core::AnalyzeResult) -> Analysis {
 }
 
 /// 守护进程侧依赖分析(重活在守护进程线程执行,客户端只等结果)
-async fn analyze_via_daemon(opts: &[String], file: &Path) -> Result<Analysis, String> {
-    let conn = daemon().await?;
+async fn analyze_via_daemon(
+    gui: &MainWindow,
+    opts: &[String],
+    file: &Path,
+) -> Result<Analysis, String> {
+    let conn = daemon(gui).await?;
     let client = FdebiProxy::builder(&conn)
         .build()
         .await
@@ -272,10 +282,11 @@ async fn analyze_via_daemon(opts: &[String], file: &Path) -> Result<Analysis, St
 
 /// 批量分析(一次 D-Bus 调用,守护进程按批内依赖顺序求解并让前序包可见)
 async fn analyze_batch_via_daemon(
+    gui: &MainWindow,
     opts: &[String],
     files: &[PathBuf],
 ) -> Result<Vec<Analysis>, String> {
-    let conn = daemon().await?;
+    let conn = daemon(gui).await?;
     let client = FdebiProxy::builder(&conn)
         .build()
         .await
@@ -325,8 +336,11 @@ async fn analyze_batch_via_daemon(
 }
 
 /// 卸载前反向依赖预检(只读;失败按“无告警”处理,不阻断卸载)
-async fn check_removal_via_daemon(name: &str) -> Result<Vec<(String, String)>, String> {
-    let conn = daemon().await?;
+async fn check_removal_via_daemon(
+    gui: &MainWindow,
+    name: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let conn = daemon(gui).await?;
     let client = FdebiProxy::builder(&conn)
         .build()
         .await
@@ -378,6 +392,13 @@ struct MainWindow {
     changes: Rc<RefCell<Option<Changes>>>,
     /// 分析代际号:文件切换/刷新后丢弃过期的守护进程结论
     analysis_gen: Cell<u64>,
+    /// 内容提取代际号:后台读取成员内容后丢弃过期回填(快速连点防乱序)
+    content_gen: Cell<u64>,
+    /// 事务运行中:外部 GApplication Open 事件不受窗口 insensitive 保护,
+    /// 此期间拒收新文件,避免与运行中的信号泵产生状态错位
+    txn_active: Cell<bool>,
+    /// 系统总线连接缓存:分析/预检/事务复用同一条连接,避免反复建连
+    bus: Rc<RefCell<Option<zbus::Connection>>>,
     /// 当前文件的 conffile 冲突(包名, 路径);安装前呈现覆盖决策对话框
     conffiles: Rc<RefCell<Vec<(String, String)>>>,
     /// 批量包列表(单文件模式下隐藏)
@@ -442,8 +463,8 @@ fn ensure_window(
     let window = ApplicationWindow::builder()
         .application(app)
         .title(gettext("Package Installer").as_str())
-        .default_width(640)
-        .default_height(500)
+        .default_width(760)
+        .default_height(620)
         //GTK4 默认不渲染 app menubar
         .show_menubar(true)
         .build();
@@ -695,6 +716,9 @@ fn build_window(window: &gtk::ApplicationWindow, apt_opts: Vec<String>) -> Rc<Ma
         current_file: Rc::new(RefCell::new(None)),
         changes: Rc::new(RefCell::new(None)),
         analysis_gen: Cell::new(0),
+        content_gen: Cell::new(0),
+        txn_active: Cell::new(false),
+        bus: Rc::new(RefCell::new(None)),
         conffiles: Rc::new(RefCell::new(Vec::new())),
         batch_scroll,
         batch_list,
@@ -760,7 +784,10 @@ fn build_window(window: &gtk::ApplicationWindow, apt_opts: Vec<String>) -> Rc<Ma
     gui
 }
 
-/// 文件树选中回调:组(0=control,1=data)与成员名决定内容来源
+/// 文件树选中回调:组(0=control,1=data)与成员名决定内容来源。
+/// 提取移出主线程:dpkg-deb --fsys-tarfile 需全量解压 data.tar,
+/// 大包可达秒级,同步执行会把界面卡死;代际号丢弃过期回填,
+/// 快速连点不同成员时后台结果可能乱序返回
 fn on_file_selected(gui: &MainWindow, sel: &gtk::TreeSelection) {
     let Some((model, iter)) = sel.selected() else {
         return;
@@ -788,36 +815,53 @@ fn on_file_selected(gui: &MainWindow, sel: &gtk::TreeSelection) {
             .set_text(&gettext("Selection is a directory"));
         return;
     }
-    let content = match group {
-        0 => DebFile::open(
-            gui.current_file
-                .borrow()
-                .as_deref()
-                .unwrap_or(Path::new("")),
-        )
-        .and_then(|deb| deb.control_content(&name).map(Some)),
-        1 => DebFile::open(
-            gui.current_file
-                .borrow()
-                .as_deref()
-                .unwrap_or(Path::new("")),
-        )
-        .and_then(|deb| deb.data_content(&name)),
-        _ => return,
-    };
-    // 文本原样显示;二进制显示文件类型(core 统一判定,规避内嵌 NUL)
-    let text = match content {
-        Ok(Some(bytes)) if !bytes.is_empty() => flow::content_preview(&bytes),
-        Ok(_) => gettext("File content can not be extracted"),
-        Err(e) => tf("Error reading file content '{0}'", &[&e.to_string()]),
-    };
-    gui.file_content.buffer().set_text(&text);
+    if group > 1 {
+        return;
+    }
+
+    let generation = gui.content_gen.get() + 1;
+    gui.content_gen.set(generation);
+    gui.file_content.buffer().set_text("");
+    let file = gui.current_file.borrow().clone().unwrap_or_default();
+    let (tx, rx) = async_channel::bounded(1);
+    let member = name;
+    std::thread::spawn(move || {
+        let res = DebFile::open(&file).and_then(|deb| match group {
+            // control 成员很小,整读;data 成员限量预读(1 MiB + 总长计数)
+            0 => deb.control_content(&member).map(|b| {
+                let len = b.len();
+                (b, len as u64)
+            }),
+            1 => deb.data_content_capped(&member, fdebi_core::debfile::PREVIEW_MAX),
+            _ => Ok((Vec::new(), 0)),
+        });
+        let _ = tx.send_blocking(res);
+    });
+    let view = gui.file_content.clone();
+    let gen_watch = gui.content_gen.clone();
+    glib::spawn_future_local(async move {
+        let content = match rx.recv().await {
+            Ok(r) => r,
+            Err(_) => return, // 发送端已消失(主窗口销毁),无需回填
+        };
+        if gen_watch.get() != generation {
+            return; // 过期结果:期间已选中其他成员/文件
+        }
+        let text = match content {
+            Ok((bytes, total)) if !bytes.is_empty() => flow::content_preview(&bytes, total),
+            Ok(_) => gettext("File content can not be extracted"),
+            Err(e) => tf("Error reading file content '{0}'", &[&e.to_string()]),
+        };
+        view.buffer().set_text(&text);
+    });
 }
 
-/// Included files 页签填充
+/// Included files 页签填充:control 组轻量(内存解压)同步填;
+/// data 组需 dpkg-deb 全量解压 data.tar(大包秒级),后台线程列出后
+/// 回填主线程 store,期间界面保持可操作
 fn fill_files(gui: &MainWindow, deb: &DebFile) {
     let store = gtk::TreeStore::new(&[glib::Type::STRING]);
-    let res = (|| -> Result<(), FdebiError> {
+    let res = (|| -> Result<gtk::TreeIter, FdebiError> {
         // 组 0:Package control data;组 1:Upstream data
         let control_header = store.append(None);
         store.set(&control_header, &[(0, &gettext("Package control data"))]);
@@ -827,20 +871,51 @@ fn fill_files(gui: &MainWindow, deb: &DebFile) {
         }
         let data_header = store.append(None);
         store.set(&data_header, &[(0, &gettext("Upstream data"))]);
-        for n in deb.data_filelist()? {
+        Ok(data_header)
+    })();
+    let data_header = match res {
+        Ok(header) => Some(header),
+        Err(e) => {
+            eprintln!("Exception while reading the filelist: '{e}'");
+            store.clear();
+            let iter = store.append(None);
+            store.set(&iter, &[(0, &gettext("Error reading filelist"))]);
+            None
+        }
+    };
+    gui.tree_files.set_model(Some(&store));
+    gui.tree_files.expand_all();
+
+    let Some(data_header) = data_header else {
+        return;
+    };
+    let (tx, rx) = async_channel::bounded::<Result<Vec<String>, String>>(1);
+    let path = deb.path().to_path_buf();
+    let list_path = path.clone();
+    std::thread::spawn(move || {
+        let res = DebFile::data_filelist_at(&list_path).map_err(|e| e.to_string());
+        let _ = tx.send_blocking(res);
+    });
+    // 回填:文件已切换则丢弃过期列表
+    let watch = gui.current_file.clone();
+    let watched = path;
+    glib::spawn_future_local(async move {
+        let names = match rx.recv().await {
+            Ok(Ok(names)) => names,
+            Ok(Err(e)) => {
+                eprintln!("Exception while reading the filelist: '{e}'");
+                vec![gettext("Error reading filelist")]
+            }
+            Err(_) => return, // 发送端已消失(主窗口销毁),无需回填
+        };
+        if watch.borrow().as_deref() != Some(watched.as_path()) {
+            return;
+        }
+        for n in names {
             let child = store.append(Some(&data_header));
             store.set(&child, &[(0, &n)]);
         }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        eprintln!("Exception while reading the filelist: '{e}'");
-        store.clear();
-        let iter = store.append(None);
-        store.set(&iter, &[(0, &gettext("Error reading filelist"))]);
-    }
-    gui.tree_files.set_model(Some(&store));
-    gui.tree_files.expand_all();
+    });
 }
 
 fn setup_actions(app: &Application, gui: &Rc<MainWindow>) {
@@ -901,8 +976,13 @@ fn setup_actions(app: &Application, gui: &Rc<MainWindow>) {
             .collect();
         if paths.len() > 1 {
             load_files(&gui_ref, paths);
-        } else if let Some(f) = gui_ref.current_file.borrow().clone() {
-            load_deb(&gui_ref, &f);
+        } else {
+            // 先取出所有权再刷新:if-let 头部的 RefCell 守卫会存活到块尾,
+            // 直接 `borrow().clone()` 会让 preview_deb 的 borrow_mut panic
+            let f = gui_ref.current_file.borrow().clone();
+            if let Some(f) = f {
+                load_deb(&gui_ref, &f);
+            }
         }
     });
     app.add_action(&refresh);
@@ -998,7 +1078,7 @@ fn load_deb(gui: &Rc<MainWindow>, file: &Path) {
     let opts = gui.apt_opts.clone();
     let version = info.version.clone();
     glib::spawn_future_local(async move {
-        let analysis = analyze_via_daemon(&opts, &file2).await;
+        let analysis = analyze_via_daemon(&gui_wait, &opts, &file2).await;
         if gui_wait.analysis_gen.get() != generation {
             return; // 过期结果:期间已打开别的文件
         }
@@ -1010,19 +1090,15 @@ fn load_deb(gui: &Rc<MainWindow>, file: &Path) {
 fn preview_deb(gui: &Rc<MainWindow>, file: &Path) -> Option<PackageInfo> {
     *gui.current_file.borrow_mut() = Some(file.to_path_buf());
 
-    // 文件不存在直接提示,并复位界面(否则残留上一个包的按钮/详情,
-    // 用户可能以为当前显示的就是待安装文件)
+    // 文件不存在直接提示;复位标题/状态,避免残留上一个包的信息
     if !file.exists() {
-        show_alert(
-            &gui.window,
-            AlertKind::Error,
-            &tf(
-                "fdebi error, file not found: {0}",
-                &[&file.display().to_string()],
-            ),
-            None,
+        let msg = tf(
+            "fdebi error, file not found: {0}",
+            &[&file.display().to_string()],
         );
-        reset_empty_ui(gui);
+        show_alert(&gui.window, AlertKind::Error, &msg, None);
+        gui.label_name.set_markup("<b><big>   </big></b>");
+        gui.label_status.set_text(&msg);
         return None;
     }
 
@@ -1035,20 +1111,32 @@ fn preview_deb(gui: &Rc<MainWindow>, file: &Path) -> Option<PackageInfo> {
                 &gettext("Could not open the software package"),
                 Some(&e.to_string()),
             );
-            reset_empty_ui(gui);
+            gui.label_name.set_markup("<b><big>   </big></b>");
+            gui.label_status.set_text(&e.to_string());
             return None;
         }
     };
     let info = flow::describe_deb(&deb);
     fill_static(gui, &info, &deb);
 
-    // 文件树(随后做依赖检查)
+    // 文件树填充后异步取依赖检查
     fill_files(gui, &deb);
     Some(info)
 }
 
 /// 打开文件列表:单文件走单文件模式,多文件进入批量模式
 fn load_files(gui: &Rc<MainWindow>, files: Vec<PathBuf>) {
+    // 事务运行中拒收新文件:外部进程经 GApplication 转发的 Open 事件
+    // 不受窗口 insensitive 保护,此时重建批量列表会与运行中的信号泵错位
+    if gui.txn_active.get() {
+        show_alert(
+            &gui.window,
+            AlertKind::Warning,
+            &gettext("A package operation is in progress"),
+            None,
+        );
+        return;
+    }
     let files = dedup_files(files);
     if files.len() <= 1 {
         if let Some(f) = files.first() {
@@ -1138,7 +1226,7 @@ fn load_files(gui: &Rc<MainWindow>, files: Vec<PathBuf>) {
             }
         }
 
-        let analysis = analyze_batch_via_daemon(&opts, &files).await;
+        let analysis = analyze_batch_via_daemon(&gui_all, &opts, &files).await;
         if gui_all.analysis_gen.get() != generation {
             return; // 过期结果:期间已打开别的文件
         }
@@ -1175,20 +1263,6 @@ fn load_files(gui: &Rc<MainWindow>, files: Vec<PathBuf>) {
         let any = gui_all.batch.borrow().iter().any(|b| b.installable);
         gui_all.button_install.set_sensitive(any);
     });
-}
-
-/// 事务结束后重新分析当前目标:部分成功/取消都会改变已安装状态。
-/// `footer` 非空时在重载完成后恢复(重载入口会先清空页脚)。
-fn reload_after_txn(gui: &Rc<MainWindow>, footer: Option<&str>) {
-    let paths: Vec<PathBuf> = gui.batch.borrow().iter().map(|b| b.path.clone()).collect();
-    if paths.len() > 1 {
-        load_files(gui, paths);
-    } else if let Some(f) = gui.current_file.borrow().clone() {
-        load_deb(gui, &f);
-    }
-    if let Some(text) = footer {
-        set_footer_status(&gui.footer_status, text);
-    }
 }
 
 /// 去重并保持选择顺序:先按路径,再按 (Package, Version, Architecture)
@@ -1260,8 +1334,8 @@ fn remove_batch_item(gui: &Rc<MainWindow>, path: &Path) {
 
 /// 列表清空后的空状态(没有文件选择页,复位主要控件)
 fn reset_empty_ui(gui: &MainWindow) {
-    // 新代际:使在途分析结果失效,避免回填覆盖空状态
-    gui.analysis_gen.set(gui.analysis_gen.get() + 1);
+    // 递增代际号:丢弃可能在途的后台回填(成员内容输出)
+    gui.content_gen.set(gui.content_gen.get() + 1);
     *gui.current_file.borrow_mut() = None;
     *gui.changes.borrow_mut() = None;
     gui.conffiles.borrow_mut().clear();
@@ -1332,11 +1406,12 @@ fn update_batch_summary(gui: &MainWindow) {
     let bad: Vec<&BatchItem> = items.iter().filter(|i| !i.failure.is_empty()).collect();
     let pending = items.iter().any(|i| i.failure.is_empty() && !i.installable);
     if !bad.is_empty() {
+        // 复数形式跟随出错的 {0}(gettext 惯例,"N of M" 以 N 定复数)
         let mut lines = vec![tf(
             &ngettext(
                 "{0} of {1} package cannot be installed",
                 "{0} of {1} packages cannot be installed",
-                items.len() as u32,
+                bad.len() as u32,
             ),
             &[&bad.len().to_string(), &items.len().to_string()],
         )];
@@ -1577,10 +1652,12 @@ fn fill_changes_details(gui: &MainWindow, changes: &Changes) {
 
 /// Details 页签与描述的静态填充
 fn fill_static(gui: &MainWindow, info: &PackageInfo, deb: &DebFile) {
-    // 包名来自包文件,必须转义后再拼 markup(否则 `<`/`&` 会破坏解析)
-    let escaped = glib::markup_escape_text(&info.package);
-    gui.label_name
-        .set_markup(&format!("<b><big>{escaped}</big></b>"));
+    // Package 字段由 deb 作者任意控制,进 markup 前必须转义,
+    // 否则恶意包可注入 Pango 标记伪造/干扰标题区显示
+    gui.label_name.set_markup(&format!(
+        "<b><big>{}</big></b>",
+        glib::markup_escape_text(&info.package)
+    ));
 
     // Debian long description:摘要加粗,正文按段落/项目符号排版
     let (summary, body) = flow::description_parts(&info.description);
@@ -1594,9 +1671,14 @@ fn fill_static(gui: &MainWindow, info: &PackageInfo, deb: &DebFile) {
     if !summary.is_empty() {
         // GtkTextTag 的 weight 属性是 gint(PangoWeight 数值),不能直接传
         // pango::Weight 值类型,否则运行时报属性类型不匹配。700 = Bold。
-        let tag = buf
-            .create_tag(Some("summary"), &[("weight", &700i32)])
-            .expect("text tag");
+        // 描述缓冲区跨文件复用(批量模式逐行预览),同名 tag 已存在时
+        // 直接复用,重复 create_tag 会触发 GTK 断言并 panic
+        let tag = match buf.tag_table().lookup("summary") {
+            Some(t) => t,
+            None => buf
+                .create_tag(Some("summary"), &[("weight", &700i32)])
+                .expect("text tag"),
+        };
         let start = buf.start_iter();
         let mut end = buf.start_iter();
         end.forward_line();
@@ -1661,7 +1743,7 @@ fn run_txn_dialog(
         .modal(true)
         .title(gettext("Applying changes").as_str())
         .default_width(760)
-        .default_height(560)
+        .default_height(620)
         .build();
     dialog.add_button(&gettext("Close"), ResponseType::Close);
     dialog.set_default_response(ResponseType::Close);
@@ -1685,8 +1767,8 @@ fn run_txn_dialog(
         .child(&textview)
         .hexpand(true)
         .vexpand(true)
-        .min_content_height(280)
-        .max_content_height(460)
+        .min_content_height(320)
+        .max_content_height(640)
         .propagate_natural_height(true)
         .build();
     let exp = gtk::Expander::new(Some(gettext("Terminal").as_str()));
@@ -1777,6 +1859,8 @@ fn run_txn_dialog(
     // (下载停滞/无 polkit agent/维护脚本等待)整个应用无法关闭。
     // 标题栏 X 发出的 DeleteEvent 响应与 Close 按钮同路处理
     gui.window.set_sensitive(false);
+    // 外部 Open 事件在事务期间被拒收(见 load_files)
+    gui.txn_active.set(true);
 
     // pulse 定时器(dpkg 行输出无精确百分比;收到数值进度后切换为 fraction,
     // 完成后置 1.0)
@@ -1813,11 +1897,12 @@ fn run_txn_dialog(
     let footer_status = gui.footer_status.clone();
     let window = gui.window.clone();
     let gui_reload = gui.clone();
+    let gui_txn = gui.clone();
     let apt_opts = gui.apt_opts.clone();
     glib::spawn_future_local(async move {
         // 连接 + 订阅 + 发起事务;任一步失败即恢复界面并告警
         let started = async {
-            let conn = daemon().await?;
+            let conn = daemon(&gui_txn).await?;
             let proxy = FdebiProxy::builder(&conn)
                 .build()
                 .await
@@ -1864,6 +1949,10 @@ fn run_txn_dialog(
                 if let Some(pid) = pulse_id.take() {
                     pid.remove();
                 }
+                // 启动失败:关闭空进度对话框(否则残留一个无事可做的窗口),
+                // 恢复界面并告警
+                dialog.destroy();
+                gui_reload.txn_active.set(false);
                 bar.set_fraction(1.0);
                 window.set_sensitive(true);
                 set_footer_status(&footer_status, &failed);
@@ -1891,6 +1980,10 @@ fn run_txn_dialog(
         let mut finished = false;
         let mut user_closed = false;
         let mut failed_rows: Vec<gtk::ListBoxRow> = Vec::new();
+        // dpkg 高频输出:行先进缓冲,每 100ms 一次 flush + 滚动,
+        // 避免逐行 insert/scroll_to_iter 的渲染开销
+        let pending = Rc::new(RefCell::new(Vec::<String>::new()));
+        let flush_scheduled = Rc::new(Cell::new(false));
         loop {
             let ev = futures_lite::future::race(async { Ev::Sig(sigs.next().await) }, async {
                 let _ = close_rx.recv().await;
@@ -1915,10 +2008,30 @@ fn run_txn_dialog(
                                 && sid == id
                             {
                                 label_status.set_text(&line);
-                                let buf = textview.buffer();
-                                let mut end = buf.end_iter();
-                                buf.insert(&mut end, &format!("{line}\n"));
-                                textview.scroll_to_iter(&mut end, 0.0, false, 0.0, 0.0);
+                                pending.borrow_mut().push(line);
+                                if !flush_scheduled.get() {
+                                    flush_scheduled.set(true);
+                                    let pending = pending.clone();
+                                    let view = textview.clone();
+                                    let scheduled = flush_scheduled.clone();
+                                    glib::timeout_add_local(
+                                        std::time::Duration::from_millis(100),
+                                        move || {
+                                            scheduled.set(false);
+                                            let lines = std::mem::take(&mut *pending.borrow_mut());
+                                            if !lines.is_empty() {
+                                                let buf = view.buffer();
+                                                let mut end = buf.end_iter();
+                                                buf.insert(
+                                                    &mut end,
+                                                    &format!("{}\n", lines.join("\n")),
+                                                );
+                                                view.scroll_to_iter(&mut end, 0.0, false, 0.0, 0.0);
+                                            }
+                                            glib::ControlFlow::Break
+                                        },
+                                    );
+                                }
                             }
                         }
                         "ProgressChanged" => {
@@ -2035,6 +2148,9 @@ fn run_txn_dialog(
             }
         }
 
+        // 信号泵已结束:无论成功/取消/流中断,事务不再活跃
+        gui_reload.txn_active.set(false);
+
         // 成功:安装任务已结束,不再回到预览页。
         // - 勾选自动关闭:立即退出,两个窗口一起关闭;
         // - 未勾选:保留对话框供查看输出,用户手动关闭时再连同预览窗口退出。
@@ -2060,20 +2176,12 @@ fn run_txn_dialog(
                 pid.remove();
             }
             window.set_sensitive(true);
-            // 取消后同样重分析:守护进程可能已执行部分 dpkg 操作,
-            // 继续显示取消前的结论会让下一次安装基于过期状态
-            reload_after_txn(&gui_reload, Some(gettext("operation cancelled").as_str()));
+            set_footer_status(&footer_status, gettext("operation cancelled").as_str());
             return;
         }
 
-        // 信号流中断且未收到 Finished(守护进程退出/总线断开):兜底恢复。
-        // 若只是订阅中断而事务仍在跑,必须像用户取消一样请求取消,
-        // 否则界面已允许再次发起安装而旧事务仍在写系统。
+        // 信号流中断且未收到 Finished(守护进程退出/总线断开):兜底恢复
         if !finished {
-            let proxy_cancel = proxy.clone();
-            glib::spawn_future_local(async move {
-                let _ = proxy_cancel.cancel(id).await;
-            });
             if let Some(pid) = pulse_id.take() {
                 pid.remove();
             }
@@ -2084,10 +2192,22 @@ fn run_txn_dialog(
             return;
         }
 
-        // 事务结束后重分析刷新:部分成功/中途取消也会改变已安装状态。
-        // 失败提示在重载入口会被清空,重载完成后恢复页脚。
-        let footer = if ok { None } else { Some(failed.as_str()) };
-        reload_after_txn(&gui_reload, footer);
+        // 事务结束后重分析刷新:部分成功/中途取消也会改变已安装状态
+        let paths: Vec<PathBuf> = gui_reload
+            .batch
+            .borrow()
+            .iter()
+            .map(|b| b.path.clone())
+            .collect();
+        if paths.len() > 1 {
+            load_files(&gui_reload, paths);
+        } else {
+            // 同上:先取所有权,避免守卫存活到 load_deb → preview_deb 的 borrow_mut
+            let f = gui_reload.current_file.borrow().clone();
+            if let Some(f) = f {
+                load_deb(&gui_reload, &f);
+            }
+        }
     });
 }
 
@@ -2173,7 +2293,7 @@ fn confirm_conffiles(parent: &gtk::Window, conflicts: &[(String, String)]) -> Op
         .message_type(MessageType::Question)
         .text(gettext("Modified configuration files").as_str())
         .secondary_text(tf(
-            "The following configuration files have been modified locally and the new package ships different versions:\n\n{0}",
+            "The following configuration files have been modified locally and the new package ships different versions:",
             &[&list],
         ))
         .build();
@@ -2194,31 +2314,23 @@ fn confirm_conffiles(parent: &gtk::Window, conflicts: &[(String, String)]) -> Op
     dlg.present();
     loop {
         glib::MainContext::default().iteration(true);
-        match rx.try_recv() {
-            Ok(v) => return v,
-            // 对话框被销毁而未触发 response:视为取消,避免死循环
-            Err(std_mpsc::TryRecvError::Disconnected) => return None,
-            Err(std_mpsc::TryRecvError::Empty) => {}
+        if let Ok(v) = rx.try_recv() {
+            return v;
         }
     }
 }
 
 fn on_install_clicked(gui: &Rc<MainWindow>) {
-    // 无有效分析结论或文件时不允许发起安装:预览失败/分析未完成时
-    // 按钮可能仍可点击,必须防止以过期或空目标发起事务
-    if gui.changes.borrow().is_none() || gui.current_file.borrow().is_none() {
-        return;
-    }
     // 提权由守护进程侧 Polkit 发起(认证对话框自动弹出),客户端无需 root
-    // 先取出未认证集合并立即释放借用:确认框内嵌套主循环可能触发
-    // load_files/load_deb 对 changes 的 borrow_mut,长借用会 panic
-    let unauth = gui
-        .changes
-        .borrow()
-        .as_ref()
-        .map(|c| c.unauthenticated.clone())
-        .unwrap_or_default();
-    if !unauth.is_empty() {
+    // 先取走未认证包列表并立即释放借用:confirm 内嵌套迭代主循环,期间
+    // 任何 load_deb/load_files 事件(菜单 Open、拖放、GApplication 转发)
+    // 都会 borrow_mut 同一字段,守卫横跨对话框会触发 BorrowMutError 崩溃;
+    // 批量路径(on_batch_install_clicked)已是先收拢后借用的安全写法
+    let unauthenticated = match gui.changes.borrow().as_ref() {
+        Some(c) if !c.unauthenticated.is_empty() => c.unauthenticated.clone(),
+        _ => Vec::new(),
+    };
+    if !unauthenticated.is_empty() {
         // 未认证包安装前确认
         let ui = GtkUi {
             parent: gui.window.clone().upcast(),
@@ -2227,7 +2339,7 @@ fn on_install_clicked(gui: &Rc<MainWindow>) {
             &gettext("Install unauthenticated software?"),
             Some(&tf(
                 "The following packages are UNAUTHENTICATED: {0}",
-                &[&unauth.join(" ")],
+                &[&unauthenticated.join(" ")],
             )),
         );
         match ok {
@@ -2331,13 +2443,13 @@ fn on_remove_clicked(gui: &Rc<MainWindow>) {
     else {
         return;
     };
-    // 异步预检期间禁用按钮:避免重复点击产生多个事务
-    gui.button_remove.set_sensitive(false);
     // 先做反向依赖只读预检(对应 deepin packageReverseDependsList):
     // dpkg -r 会因反向依赖失败,提前列出受影响包供用户决定;预检失败不阻断
     let gui_check = gui.clone();
     glib::spawn_future_local(async move {
-        let affected = check_removal_via_daemon(&pkgname).await.unwrap_or_default();
+        let affected = check_removal_via_daemon(&gui_check, &pkgname)
+            .await
+            .unwrap_or_default();
         if !affected.is_empty() {
             let list = affected
                 .iter()
@@ -2366,22 +2478,8 @@ fn on_remove_clicked(gui: &Rc<MainWindow>) {
             };
             match ui.confirm(&gettext("Reverse dependencies will break"), Some(&body)) {
                 Ok(true) => {}
-                _ => {
-                    gui_check.button_remove.set_sensitive(true);
-                    return;
-                }
+                _ => return,
             }
-        }
-        // 预检期间可能已切换文件:目标不再是当前包时放弃,避免卸载错包
-        let still = gui_check
-            .current_file
-            .borrow()
-            .clone()
-            .and_then(|f| DebFile::open(&f).ok())
-            .and_then(|d| d.field_trimmed("Package").map(String::from));
-        if still.as_deref() != Some(pkgname.as_str()) {
-            gui_check.button_remove.set_sensitive(true);
-            return;
         }
         run_txn_dialog(
             &gui_check,

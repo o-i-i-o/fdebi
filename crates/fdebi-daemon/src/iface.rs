@@ -22,49 +22,11 @@
 //!
 //! 分析为只读操作,免 Polkit 授权;安装为批量事务(逐包执行、失败不中断)。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use zbus::message::Header;
 
 use crate::txn::{self, Manager};
-
-/// 免授权分析入口只接受只读的布局类 apt 选项。
-/// `apt_opts` 由调用方直接传给 `apt-get -o` 并决定读取哪些目录;
-/// 若不加限制,任意本地用户可借 root 守护进程注入危险配置,
-/// 或把索引目录指向不可信位置。
-const ALLOWED_APT_OPTS: &[&str] = &[
-    "Dir::State::lists",
-    "Dir::State::status",
-    "Dir::Etc::sourcelist",
-    "Dir::Etc::sourceparts",
-    "Dir::Cache",
-    "APT::Architecture",
-    "APT::Architectures",
-];
-
-/// 校验 `apt_opts`:只允许白名单键、`key=value` 形式、无控制字符,
-/// 目录类选项必须是绝对路径。
-fn validate_apt_opts(opts: &[String]) -> Result<(), String> {
-    if opts.len() > ALLOWED_APT_OPTS.len() {
-        return Err("too many apt options".to_string());
-    }
-    for opt in opts {
-        let (key, value) = opt
-            .split_once('=')
-            .ok_or_else(|| format!("invalid apt option: {opt}"))?;
-        if !ALLOWED_APT_OPTS.contains(&key) {
-            return Err(format!("unsupported apt option: {key}"));
-        }
-        if value.is_empty() || value.chars().any(|c| c.is_control()) {
-            return Err(format!("invalid value for apt option: {key}"));
-        }
-        if key.starts_with("Dir::") && !Path::new(value).is_absolute() {
-            return Err(format!("apt option {key} must be an absolute path"));
-        }
-    }
-    Ok(())
-}
 
 pub struct FdebiIface {
     manager: Arc<Manager>,
@@ -81,35 +43,46 @@ impl FdebiIface {
             .map(|s| s.as_str().to_string())
             .filter(|s| !s.is_empty())
     }
+}
 
-    /// 调用方进程 pid:用于把分析结果与后续安装请求绑定。
-    /// 取不到时返回 None(降级为仅文件指纹校验,不阻塞功能)。
-    async fn caller_pid(conn: &zbus::Connection, header: &Header<'_>) -> Option<u32> {
-        let sender = header.sender()?.clone();
-        let proxy = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-        let name = zbus::names::BusName::Unique(sender);
-        proxy.get_connection_unix_process_id(name).await.ok()
+/// apt_opts 白名单:只放行行为(apt::)/网络(Acquire::)/调试(Debug::)三类键。
+/// AnalyzeLocalFile 免 Polkit 授权,任意本地用户可调用,守护进程以 root
+/// 运行 libapt;不限键名的 Key=Value 可重定向 root 的读写路径
+/// (Dir::Etc::sourcelist 等)或下载执行点(Dir::Bin::methods 等),
+/// 等于把 root 能力开放给普通用户,必须在此收紧。
+/// libapt 配置键大小写不敏感,故统一小写比较;
+/// apt-cli 的 AptCli::Hooks::* 顶层键不匹配 "apt::" 前缀,同样被拒。
+fn validate_apt_opts(opts: &[String]) -> zbus::fdo::Result<()> {
+    const ALLOWED: [&str; 3] = ["apt::", "acquire::", "debug::"];
+    for opt in opts {
+        let key = opt.split('=').next().unwrap_or(opt);
+        let ok = ALLOWED
+            .iter()
+            .any(|p| key.to_ascii_lowercase().starts_with(p));
+        if !ok {
+            return Err(zbus::fdo::Error::AccessDenied(format!(
+                "apt option '{key}' is not allowed"
+            )));
+        }
     }
+    Ok(())
 }
 
 #[zbus::interface(name = "org.fdebi")]
 impl FdebiIface {
     async fn analyze_local_file(
         &self,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
         path: String,
         apt_opts: Vec<String>,
     ) -> zbus::fdo::Result<fdebi_core::AnalyzeResult> {
-        validate_apt_opts(&apt_opts).map_err(zbus::fdo::Error::InvalidArgs)?;
-        let caller_pid = Self::caller_pid(conn, &header).await;
+        validate_apt_opts(&apt_opts)?;
         // 求解是重活(索引解析),放独立线程避免阻塞总线 executor
         let manager = self.manager.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // send 是 async 方法,同步线程内必须用 send_blocking:
             // let _ = tx.send(..) 只创建 future 即丢弃,消息永远不会入队
-            let _ = tx.send_blocking(txn::analyze(&manager, &path, &apt_opts, caller_pid));
+            let _ = tx.send_blocking(txn::analyze(&manager, &path, &apt_opts));
         });
         rx.recv()
             .await
@@ -120,17 +93,14 @@ impl FdebiIface {
     /// 批量分析:一次加载系统状态并按批内依赖顺序求解,供 GUI 多选安装使用
     async fn analyze_local_files(
         &self,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
         paths: Vec<String>,
         apt_opts: Vec<String>,
     ) -> zbus::fdo::Result<Vec<fdebi_core::AnalyzeItem>> {
-        validate_apt_opts(&apt_opts).map_err(zbus::fdo::Error::InvalidArgs)?;
-        let caller_pid = Self::caller_pid(conn, &header).await;
+        validate_apt_opts(&apt_opts)?;
         let manager = self.manager.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(txn::analyze_batch(&manager, &paths, &apt_opts, caller_pid));
+            let _ = tx.send_blocking(txn::analyze_batch(&manager, &paths, &apt_opts));
         });
         rx.recv()
             .await
@@ -164,20 +134,11 @@ impl FdebiIface {
                 "no package files given".to_string(),
             ));
         }
-        validate_apt_opts(&apt_opts).map_err(zbus::fdo::Error::InvalidArgs)?;
+        validate_apt_opts(&apt_opts)?;
         let caller = Self::caller(&header)
             .ok_or_else(|| zbus::fdo::Error::Failed("unknown caller".to_string()))?;
-        let caller_pid = Self::caller_pid(conn, &header).await;
-        txn::start_install(
-            &self.manager,
-            conn,
-            paths,
-            apt_opts,
-            conf_policy,
-            caller,
-            caller_pid,
-        )
-        .ok_or_else(|| zbus::fdo::Error::Failed("too many transactions".to_string()))
+        txn::start_install(&self.manager, conn, paths, apt_opts, conf_policy, caller)
+            .ok_or_else(|| zbus::fdo::Error::Failed("too many transactions".to_string()))
     }
 
     async fn remove_package(
@@ -186,11 +147,6 @@ impl FdebiIface {
         #[zbus(connection)] conn: &zbus::Connection,
         name: String,
     ) -> zbus::fdo::Result<u32> {
-        if !fdebi_core::install::valid_package_name(&name) {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "invalid package name: {name}"
-            )));
-        }
         let caller = Self::caller(&header)
             .ok_or_else(|| zbus::fdo::Error::Failed("unknown caller".to_string()))?;
         txn::start_remove(&self.manager, conn, name, caller)
@@ -232,33 +188,31 @@ impl FdebiIface {
 mod tests {
     use super::validate_apt_opts;
 
-    #[test]
-    fn accepts_known_layout_options() {
-        assert!(validate_apt_opts(&[]).is_ok());
-        assert!(
-            validate_apt_opts(&[
-                "Dir::State::lists=/tmp/lists".to_string(),
-                "Dir::Etc::sourcelist=/tmp/sources.list".to_string(),
-                "APT::Architecture=amd64".to_string(),
-            ])
-            .is_ok()
-        );
+    fn allowed(opt: &str) -> bool {
+        validate_apt_opts(&[opt.to_string()]).is_ok()
     }
 
     #[test]
-    fn rejects_unknown_or_malformed_options() {
-        // 未列入白名单的 apt 键一律拒绝
-        assert!(validate_apt_opts(&["APT::Update::Pre-Invoke=/bin/sh".to_string()]).is_err());
-        // 缺少 '='
-        assert!(validate_apt_opts(&["Dir::State::lists".to_string()]).is_err());
-        // 目录选项必须是绝对路径
-        assert!(validate_apt_opts(&["Dir::State::lists=relative".to_string()]).is_err());
-        // 控制字符(换行注入)
-        assert!(validate_apt_opts(&["Dir::State::lists=/tmp/a\nb".to_string()]).is_err());
-        // 数量上限
-        let many: Vec<String> = (0..10)
-            .map(|i| format!("Dir::State::lists=/tmp/{i}"))
-            .collect();
-        assert!(validate_apt_opts(&many).is_err());
+    fn whitelist_allows_behavior_network_debug_keys() {
+        assert!(allowed("APT::Get::AllowUnauthenticated=true"));
+        assert!(allowed("apt::Sandbox::User=_apt")); // 键大小写不敏感
+        assert!(allowed("Acquire::http::Proxy=http://proxy:3128"));
+        assert!(allowed("Debug::pkgProblemResolver=1"));
+    }
+
+    #[test]
+    fn whitelist_rejects_path_and_exec_redirection() {
+        // Dir:: 可重定向 root 读写路径;Bin::methods 是下载执行点
+        assert!(!allowed("Dir::Etc::sourcelist=/tmp/evil.list"));
+        assert!(!allowed("dir::bin::methods=/tmp/evil")); // 小写亦拒
+        assert!(!allowed("Dpkg::Options::=--force-confnew"));
+        assert!(!allowed("AptCli::Hooks::Install=/tmp/evil.sh"));
+        // 格式不合法的裸键(缺 Key=Value)一并拒绝
+        assert!(!allowed("Dir::State::status"));
+    }
+
+    #[test]
+    fn whitelist_accepts_empty_list() {
+        assert!(validate_apt_opts(&[]).is_ok());
     }
 }

@@ -16,5 +16,3 @@ async-io.workspace = true
 async-channel.workspace = true
 # 信号体类型约束(Serialize + DynamicType);zvariant 已传递引入
 serde.workspace = true
-# open(O_NONBLOCK) 标志:防止分析/安装被 FIFO 阻塞
-libc.workspace = true

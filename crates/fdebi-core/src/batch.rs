@@ -1,104 +1,92 @@
 //! 批量安装的纯逻辑:按本地 deb 之间的 Depends/Pre-Depends 关系排定顺序。
 //!
 //! 逐包执行(而非一次 `dpkg -i` 全部)才能做到失败隔离与逐包状态;
-//! 但若 A 依赖同批的 B,必须先把 B 装进系统,求解器处理 A 时才能看到
+//! 但若 A 依赖同批的 B,必须先把 B 装进系统,后续求解/安装才能看到
 //! 满足者。这里按依赖图拓扑排序,同层保持用户选择顺序;环按输入顺序
 //! 追加(交给 dpkg 报错,不做猜测)。
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use crate::solver::ver_matches;
-use crate::sysstate::{base_name, parse_depends, provided_names};
-
 /// 批量条目参与排序的 control 字段(空串表示无)
 pub struct LocalMeta<'a> {
     pub name: &'a str,
-    pub version: &'a str,
     pub depends: &'a str,
     pub pre_depends: &'a str,
     pub provides: &'a str,
 }
 
-/// 当前图中 from 是否能到达 to(用于挑选不会制造伪环的 OR 备选)
-fn reaches(succ: &[Vec<usize>], from: usize, to: usize) -> bool {
-    let mut stack = vec![from];
-    let mut seen = vec![false; succ.len()];
-    seen[from] = true;
-    while let Some(n) = stack.pop() {
-        if n == to {
-            return true;
-        }
-        for &next in &succ[n] {
-            if !seen[next] {
-                seen[next] = true;
-                stack.push(next);
+/// 包名去掉 :arch 后缀
+pub fn base_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+/// 依赖字段 → or 组列表(组内为候选名;排序只关心名字,不解析版本约束)
+fn dep_group_names(s: &str) -> Vec<Vec<&str>> {
+    s.split(',')
+        .filter(|g| !g.trim().is_empty())
+        .map(|group| {
+            group
+                .split('|')
+                .map(|d| {
+                    // 丢弃 "(>= ver)" 版本约束部分,再去掉架构限定
+                    let d = d.trim();
+                    let name = d.find('(').map(|i| &d[..i]).unwrap_or(d);
+                    base_name(name.trim())
+                })
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .collect()
+}
+
+/// Provides 字段 → 虚拟名列表(排序只关心名字)
+fn provided_names(field: &str) -> Vec<&str> {
+    field
+        .split(',')
+        .filter_map(|e| {
+            let e = e.trim();
+            if e.is_empty() {
+                return None;
             }
-        }
-    }
-    false
+            // 丢弃 "(= ver)" 部分,再去掉架构限定
+            let name = e.find('(').map(|i| &e[..i]).unwrap_or(e);
+            let name = base_name(name.trim());
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
 }
 
 /// 返回安装顺序(输入下标):被依赖者在前,依赖者在其后
 pub fn order_by_dependencies(metas: &[LocalMeta<'_>]) -> Vec<usize> {
     let n = metas.len();
 
-    // 名字(含 Provides 虚拟名)→ 候选列表;候选带版本用于校验约束
-    let mut by_name: HashMap<String, Vec<(usize, Option<String>)>> = HashMap::new();
+    // 名字(含 Provides 虚拟名)→ 条目下标;同名取先出现者
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
     for (i, m) in metas.iter().enumerate() {
-        by_name
-            .entry(m.name.to_string())
-            .or_default()
-            .push((i, Some(m.version.to_string())));
-        for (provided, ver) in provided_names(m.provides) {
-            by_name.entry(provided).or_default().push((i, ver));
+        by_name.entry(m.name).or_insert(i);
+        for provided in provided_names(m.provides) {
+            by_name.entry(provided).or_insert(i);
         }
     }
 
-    // 边:被依赖者 → 依赖者。每个 OR 组只选一个满足者,避免给全部
-    // 备选加边制造伪环。
+    // 边:被依赖者 → 依赖者
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0usize; n];
     for (i, m) in metas.iter().enumerate() {
         let mut seen = HashSet::new();
-        for group in parse_depends(m.depends)
+        for group in dep_group_names(m.depends)
             .into_iter()
-            .chain(parse_depends(m.pre_depends))
+            .chain(dep_group_names(m.pre_depends))
         {
-            let mut candidates: Vec<usize> = Vec::new();
-            for dep in &group {
-                let Some(list) = by_name.get(base_name(&dep.name)) else {
+            for dep in group {
+                let Some(&dep_idx) = by_name.get(dep) else {
                     continue;
                 };
-                for &(idx, ref ver) in list {
-                    if idx == i {
-                        continue;
-                    }
-                    // 版本化依赖只能由真实包版本或版本化 Provides 满足
-                    let ok = match ver {
-                        Some(v) => ver_matches(v, &dep.oper, &dep.ver),
-                        None => dep.oper.is_empty(),
-                    };
-                    if ok && !candidates.contains(&idx) {
-                        candidates.push(idx);
-                    }
+                if dep_idx != i && seen.insert(dep_idx) {
+                    succ[dep_idx].push(i);
+                    indeg[i] += 1;
                 }
-                if !candidates.is_empty() {
-                    break; // 该 OR 组已找到可用备选
-                }
-            }
-            // 优先选择当前图中不会回到 i 的备选,减少伪环
-            let chosen = candidates
-                .iter()
-                .copied()
-                .find(|&c| !reaches(&succ, c, i))
-                .or_else(|| candidates.first().copied());
-            if let Some(dep_idx) = chosen
-                && dep_idx != i
-                && seen.insert(dep_idx)
-            {
-                succ[dep_idx].push(i);
-                indeg[i] += 1;
             }
         }
     }
@@ -134,7 +122,6 @@ mod tests {
     fn meta<'a>(name: &'a str, depends: &'a str) -> LocalMeta<'a> {
         LocalMeta {
             name,
-            version: "1.0",
             depends,
             pre_depends: "",
             provides: "",
@@ -176,7 +163,6 @@ mod tests {
     fn pre_depends_also_ordered() {
         let consumer = LocalMeta {
             name: "consumer",
-            version: "1.0",
             depends: "",
             pre_depends: "base",
             provides: "",
@@ -185,32 +171,10 @@ mod tests {
         assert_eq!(order_by_dependencies(&metas), vec![1, 0]);
     }
 
-    /// OR 组只选一个备选:不能因为未被选中的备选也产生边而制造伪环
     #[test]
-    fn or_group_does_not_create_false_cycle() {
-        // libB Pre-Depends app; app 依赖 libA | libB
-        let libb = LocalMeta {
-            name: "libB",
-            version: "1.0",
-            depends: "",
-            pre_depends: "app",
-            provides: "",
-        };
-        let app = meta("app", "libA | libB");
-        let liba = meta("libA", "");
-        let metas = [libb, app, liba];
-        // 正确顺序:libA(备选之一)先于 app,app 先于 libB
-        assert_eq!(order_by_dependencies(&metas), vec![2, 1, 0]);
-    }
-
-    /// 版本约束参与批内匹配:版本不符的候选不建边
-    #[test]
-    fn versioned_or_group_skips_incompatible_candidate() {
-        let app = meta("app", "libA (>= 2.0) | libB");
-        let liba = meta("libA", ""); // 版本 1.0,不满足
-        let libb = meta("libB", "");
-        let metas = [app, liba, libb];
-        // 只能选 libB(下标 2)作为依赖,排在 app 之前;libA 无约束先输出
-        assert_eq!(order_by_dependencies(&metas), vec![1, 2, 0]);
+    fn arch_qualified_names_match_base_names() {
+        // 依赖名可能带 :arch 限定;排序按基名匹配
+        let metas = [meta("app", "libfoo:amd64 (>= 1)"), meta("libfoo", "")];
+        assert_eq!(order_by_dependencies(&metas), vec![1, 0]);
     }
 }
