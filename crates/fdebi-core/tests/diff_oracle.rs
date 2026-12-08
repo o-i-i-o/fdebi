@@ -1,7 +1,7 @@
 //! 差分测试:以 `dpkg-deb -f` 为 oracle 校准 control 解析语义(逐字节)。
 //!
 //! 历史上的 Tier B(对照旧版 python gdebi --apt-line 输出)随求解器替换
-//! 与参考脚本移出仓库而删除;求解行为以 src/solver.rs 的单元测试为准。
+//! 与参考脚本移出仓库而删除;求解行为由 libapt-pkg 负责(见 src/apt.rs)。
 
 use std::path::PathBuf;
 use std::process::Command;

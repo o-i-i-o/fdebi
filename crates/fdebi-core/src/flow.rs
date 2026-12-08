@@ -11,10 +11,7 @@ use crate::i18n::tf;
 pub struct PackageInfo {
     pub package: String,
     pub version: String,
-    pub architecture: String,
     pub description: String,
-    /// Depends 字段按逗号拆分
-    pub depends: Vec<String>,
 }
 
 fn field_or(deb: &DebFile, name: &str) -> String {
@@ -26,12 +23,7 @@ pub fn describe_deb(deb: &DebFile) -> PackageInfo {
     PackageInfo {
         package: field_or(deb, "Package"),
         version: field_or(deb, "Version"),
-        architecture: field_or(deb, "Architecture"),
         description: field_or(deb, "Description"),
-        depends: deb
-            .field_trimmed("Depends")
-            .map(|s| s.split(',').map(str::trim).map(String::from).collect())
-            .unwrap_or_default(),
     }
 }
 

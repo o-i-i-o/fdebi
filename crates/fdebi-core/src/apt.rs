@@ -42,7 +42,6 @@ unsafe extern "C" {
     fn fdebi_apt_add_volatile(ctx: *mut FdebiApt, path: *const c_char) -> c_int;
     fn fdebi_apt_build(ctx: *mut FdebiApt) -> c_int;
     fn fdebi_apt_native_arch(ctx: *mut FdebiApt) -> *const c_char;
-    fn fdebi_apt_foreign_arches(ctx: *mut FdebiApt) -> *const c_char;
     fn fdebi_apt_installed_version(ctx: *mut FdebiApt, key: *const c_char) -> *const c_char;
     fn fdebi_apt_repo_version(ctx: *mut FdebiApt, key: *const c_char) -> *const c_char;
     fn fdebi_apt_conffiles(ctx: *mut FdebiApt, key: *const c_char) -> *const c_char;
@@ -92,7 +91,6 @@ pub struct Prior {
 pub struct Apt {
     raw: *mut FdebiApt,
     native_arch: String,
-    foreign_arches: Vec<String>,
     built: bool,
     /// libapt-pkg global state is not thread safe; keeping the handle on its
     /// creating thread also keeps the C++ mutex owner there.
@@ -112,7 +110,6 @@ impl Apt {
         let mut apt = Self {
             raw,
             native_arch: String::new(),
-            foreign_arches: Vec::new(),
             built: false,
             _not_send: PhantomData,
         };
@@ -152,13 +149,6 @@ impl Apt {
             )));
         }
         apt.native_arch = native;
-        apt.foreign_arches = apt
-            .query(fdebi_apt_foreign_arches)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(String::from)
-            .collect();
         Ok(apt)
     }
 
@@ -211,15 +201,6 @@ impl Apt {
         }
         self.built = true;
         Ok(())
-    }
-
-    pub fn native_arch(&self) -> &str {
-        &self.native_arch
-    }
-
-    #[allow(dead_code)]
-    pub fn foreign_arches(&self) -> &[String] {
-        &self.foreign_arches
     }
 
     /// apt key for a local deb (`name`, or `name:arch` for foreign arch).
@@ -417,16 +398,14 @@ impl Apt {
         let downloads = text(fdebi_apt_result_downloads, self.raw)
             .lines()
             .filter_map(|line| {
-                let mut fields = line.splitn(4, '\t');
+                let mut fields = line.splitn(3, '\t');
                 let name = fields.next()?;
                 let version = fields.next()?;
                 let size = fields.next()?.parse().unwrap_or(0);
-                let trusted = fields.next()? == "1";
                 (!name.is_empty()).then(|| DownloadSpec {
                     name: name.to_string(),
                     version: version.to_string(),
                     size,
-                    trusted,
                 })
             })
             .collect();

@@ -3,8 +3,6 @@
 //! 这些类型是 daemon/GTK/CLI 共用的结果契约:文本记录由 shim 转换而来,
 //! 前端只消费结构化字段,不感知 libapt-pkg。
 
-use crate::i18n::gettext;
-
 /// 下载坐标(仓库候选被选中时生成;本地 deb 直接走 dpkg -i)
 #[derive(Debug, Clone)]
 pub struct DownloadSpec {
@@ -13,8 +11,6 @@ pub struct DownloadSpec {
     pub version: String,
     /// 归档大小(字节;来源为 Packages 元数据)
     pub size: u64,
-    /// 归档是否来自受信任的软件源
-    pub trusted: bool,
 }
 
 /// 待安装包的变更类型(相对当前已装版本)
@@ -81,21 +77,4 @@ pub struct Resolution {
 pub enum Verdict {
     Installable(Resolution),
     Uninstallable(String),
-}
-
-impl Verdict {
-    /// 失败原因;可安装为 None
-    pub fn failure(&self) -> Option<&str> {
-        match self {
-            Self::Installable(_) => None,
-            Self::Uninstallable(reason) => Some(reason),
-        }
-    }
-
-    /// 统一的"求解失败"文案(shim 返回失败且无细分原因时使用)
-    pub fn unsolvable() -> Self {
-        Self::Uninstallable(gettext(
-            "Failed to satisfy all dependencies (conflicting requests or missing packages)",
-        ))
-    }
 }

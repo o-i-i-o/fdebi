@@ -77,12 +77,11 @@ impl FdebiIface {
     ) -> zbus::fdo::Result<fdebi_core::AnalyzeResult> {
         validate_apt_opts(&apt_opts)?;
         // 求解是重活(索引解析),放独立线程避免阻塞总线 executor
-        let manager = self.manager.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // send 是 async 方法,同步线程内必须用 send_blocking:
             // let _ = tx.send(..) 只创建 future 即丢弃,消息永远不会入队
-            let _ = tx.send_blocking(txn::analyze(&manager, &path, &apt_opts));
+            let _ = tx.send_blocking(txn::analyze(&path, &apt_opts));
         });
         rx.recv()
             .await
@@ -97,10 +96,9 @@ impl FdebiIface {
         apt_opts: Vec<String>,
     ) -> zbus::fdo::Result<Vec<fdebi_core::AnalyzeItem>> {
         validate_apt_opts(&apt_opts)?;
-        let manager = self.manager.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(txn::analyze_batch(&manager, &paths, &apt_opts));
+            let _ = tx.send_blocking(txn::analyze_batch(&paths, &apt_opts));
         });
         rx.recv()
             .await
@@ -110,10 +108,9 @@ impl FdebiIface {
 
     /// 卸载前反向依赖预检(只读):返回 [(受影响包, 依赖组)]
     async fn check_removal(&self, name: String) -> zbus::fdo::Result<Vec<(String, String)>> {
-        let manager = self.manager.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(txn::check_removal(&manager, &name));
+            let _ = tx.send_blocking(txn::check_removal(&name));
         });
         rx.recv()
             .await

@@ -34,8 +34,6 @@ int fdebi_apt_add_volatile(FdebiApt *ctx, const char *path);
 int fdebi_apt_build(FdebiApt *ctx);
 
 const char *fdebi_apt_native_arch(FdebiApt *ctx);
-/* newline separated */
-const char *fdebi_apt_foreign_arches(FdebiApt *ctx);
 
 /* Empty string when not installed / no repository candidate. */
 const char *fdebi_apt_installed_version(FdebiApt *ctx, const char *key);
@@ -72,7 +70,7 @@ const char *fdebi_apt_result_install(FdebiApt *ctx);
 const char *fdebi_apt_result_remove(FdebiApt *ctx);
 /* name\n */
 const char *fdebi_apt_result_unauth(FdebiApt *ctx);
-/* name\tversion\tsize\ttrusted(0|1)\n */
+/* name\tversion\tsize\n */
 const char *fdebi_apt_result_downloads(FdebiApt *ctx);
 
 const char *fdebi_apt_last_error(FdebiApt *ctx);

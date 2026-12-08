@@ -1,7 +1,7 @@
 //! fdebi-core:本地 .deb 解析、libapt-pkg 依赖求解与安装编排核心(独立项目 fdebi 的核心库)。
 //!
 //! 定位:轻量的可视化 .deb 安装器(双击 deb 文件或 GUI 内选择文件安装)。
-//! 分层:GUI 瘦客户端 → D-Bus 守护进程([`fdebi-daemon`]) → [`apt`] 求解 →
+//! 分层:GUI 瘦客户端 → D-Bus 守护进程(crates/fdebi-daemon) → [`apt`] 求解 →
 //! [`ui`] trait 回调 → dpkg 执行层。
 //!
 //! 依赖解析/索引/下载全部委托 libapt-pkg(经 C ABI shim,见 native/apt_shim.cc;
@@ -15,8 +15,6 @@
 //! - [`pty`]:debconf 交互式安装的伪终端执行(行式问答 + 应答注入)
 //! - [`install`]:dpkg 执行层(批量 -i + 取消句柄),进度经 [`ui::InstallProgress`]
 //!   转发
-//!
-//! [`fdebi-daemon`]: https://github.com/ 载荷分离说明见 crates/fdebi-daemon
 
 mod control;
 
@@ -76,4 +74,3 @@ pub type AnalyzeItem = (
     bool,
 );
 pub use version::cmp_version;
-pub use version::version_is_valid;

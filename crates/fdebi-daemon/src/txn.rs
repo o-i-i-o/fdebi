@@ -213,7 +213,7 @@ pub fn start_install(
     std::thread::spawn(move || {
         let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
         let Some(txn) = txn else { return };
-        run_install(&m, &conn, &txn, id, &req);
+        run_install(&conn, &txn, id, &req);
     });
     Some(id)
 }
@@ -231,7 +231,7 @@ pub fn start_remove(
     std::thread::spawn(move || {
         let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
         let Some(txn) = txn else { return };
-        run_remove(&m, &conn, &txn, id, &name, &caller);
+        run_remove(&conn, &txn, id, &name, &caller);
     });
     Some(id)
 }
@@ -340,22 +340,16 @@ fn analyze_deb(
 }
 
 /// 只读分析(D-Bus 方法内同步执行,重活放独立线程避免阻塞总线任务)
-pub fn analyze(
-    manager: &Arc<Manager>,
-    path: &str,
-    apt_opts: &[String],
-) -> Result<fdebi_core::AnalyzeResult, String> {
+pub fn analyze(path: &str, apt_opts: &[String]) -> Result<fdebi_core::AnalyzeResult, String> {
     // 只读免授权:先校验并打开文件,再构建 apt 缓存
     let deb = open_item(path)?;
-    let _ = manager;
     let mut apt = Apt::with_debs(apt_opts, &[PathBuf::from(path)]).map_err(|e| e.to_string())?;
     let apt_stale = apt::lists_stale(apt_opts);
     analyze_deb(&mut apt, &deb, apt_stale).map_err(|e| e.to_string())
 }
 
 /// 卸载前反向依赖预检:返回 [(受影响包, 依赖组)];只读,无需授权
-pub fn check_removal(manager: &Arc<Manager>, name: &str) -> Result<Vec<(String, String)>, String> {
-    let _ = manager;
+pub fn check_removal(name: &str) -> Result<Vec<(String, String)>, String> {
     let mut apt = Apt::open(&[]).map_err(|e| e.to_string())?;
     apt.build().map_err(|e| e.to_string())?;
     apt.reverse_deps(name).map_err(|e| e.to_string())
@@ -367,11 +361,9 @@ pub fn check_removal(manager: &Arc<Manager>, name: &str) -> Result<Vec<(String, 
 ///
 /// 返回值与 `paths` 一一对应;单个文件打开失败只影响该项。
 pub fn analyze_batch(
-    manager: &Arc<Manager>,
     paths: &[String],
     apt_opts: &[String],
 ) -> Result<Vec<fdebi_core::AnalyzeItem>, String> {
-    let _ = manager;
     let broken = broken_snapshot(apt_opts);
     let apt_stale = apt::lists_stale(apt_opts);
 
@@ -554,13 +546,7 @@ fn installed_summary(installed: usize, total: usize) -> String {
     )
 }
 
-fn run_install(
-    _manager: &Arc<Manager>,
-    conn: &zbus::Connection,
-    txn: &Arc<Txn>,
-    id: u32,
-    req: &InstallRequest,
-) {
+fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRequest) {
     let InstallRequest {
         paths,
         apt_opts,
@@ -862,15 +848,7 @@ fn run_install(
     }
 }
 
-fn run_remove(
-    manager: &Arc<Manager>,
-    conn: &zbus::Connection,
-    txn: &Arc<Txn>,
-    id: u32,
-    name: &str,
-    caller: &str,
-) {
-    let _ = manager;
+fn run_remove(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, name: &str, caller: &str) {
     *txn.state.lock().unwrap() = (WAITING_AUTH.to_string(), String::new());
     emit(conn, "TransactionEvent", &(id, WAITING_AUTH.to_string()));
     let auth = async_io::block_on(polkit::check_authorized(

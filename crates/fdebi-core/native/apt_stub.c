@@ -37,11 +37,6 @@ const char *fdebi_apt_native_arch(FdebiApt *ctx) {
    return fdebi_stub_empty;
 }
 
-const char *fdebi_apt_foreign_arches(FdebiApt *ctx) {
-   (void)ctx;
-   return fdebi_stub_empty;
-}
-
 const char *fdebi_apt_installed_version(FdebiApt *ctx, const char *key) {
    (void)ctx;
    (void)key;

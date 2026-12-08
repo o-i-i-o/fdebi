@@ -438,21 +438,6 @@ const char *fdebi_apt_native_arch(FdebiApt *ctx) {
    return ctx->scratch.c_str();
 }
 
-const char *fdebi_apt_foreign_arches(FdebiApt *ctx) {
-   if (ctx == nullptr)
-      return "";
-   std::string native = _config->Find("APT::Architecture");
-   ctx->scratch.clear();
-   for (std::string const &arch : APT::Configuration::getArchitectures()) {
-      if (arch == native || arch.empty())
-         continue;
-      if (!ctx->scratch.empty())
-         ctx->scratch.push_back('\n');
-      ctx->scratch += arch;
-   }
-   return ctx->scratch.c_str();
-}
-
 const char *fdebi_apt_installed_version(FdebiApt *ctx, const char *key) {
    if (ctx == nullptr || key == nullptr || !ctx->built)
       return "";
@@ -682,8 +667,7 @@ int fdebi_apt_solve(FdebiApt *ctx, const char *name, const char *version,
             unsigned long long size =
                 static_cast<unsigned long long>(ver->Size);
             append_record(ctx->result_downloads,
-                          {entry.key, ver.VerStr(), std::to_string(size),
-                           version_trusted(*ctx->cache, ver) ? "1" : "0"});
+                          {entry.key, ver.VerStr(), std::to_string(size)});
          }
       }
       if (entry.key != key && !version_trusted(*ctx->cache, ver) &&
