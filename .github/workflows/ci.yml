@@ -1,20 +1,19 @@
 name: CI
 
+# 手动触发的检查/打包工作流。tag 发布由 release.yml 负责,它通过
+# workflow_call 复用本文件的 check/package 逻辑,避免两套构建脚本漂移。
 on:
-  push:
-    branches: [main, master]
-  pull_request:
+  workflow_dispatch: # 手动触发:检查 + 打包,不发布
   workflow_call: # 供 release.yml 复用:CD 发布前强制过 CI 门禁
-  workflow_dispatch:
 
 # 最小权限;发布所需的 contents: write 只在 release.yml 的发布 job 上单独授予
 permissions:
   contents: read
 
-# 同 ref 新提交自动取消仍在跑的旧运行(PR 必取消;tag/分支推送保留完整记录)
+# 手动重复触发时取消同 ref 的旧运行;tag 发布由 release.yml 自行串行
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -548,7 +548,9 @@ fn lines(
 /// apt lists are older than the configured sources (or absent): a prompt to
 /// run `apt update`, never a hard failure.
 pub fn lists_stale(apt_opts: &[String]) -> bool {
-    use std::path::Path;
+    fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
 
     fn newest_mtime(dir: &Path, accept: impl Fn(&str) -> bool) -> Option<std::time::SystemTime> {
         std::fs::read_dir(dir)
@@ -564,9 +566,17 @@ pub fn lists_stale(apt_opts: &[String]) -> bool {
         .find_map(|opt| opt.strip_prefix("Dir::State::lists="))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(LISTS_DIR));
-    let lists = newest_mtime(&lists_dir, |name| {
+    let has_lists = newest_mtime(&lists_dir, |name| {
         name.contains("Packages") && !name.contains("Translation")
-    });
+    })
+    .is_some();
+    // apt 会把索引文件的 mtime 设为仓库端的 Last-Modified,而不是本地下载
+    // 时间,因此索引文件 mtime 不能用来判断是否过期。唯一可靠的依据是 apt
+    // 更新成功后 touch 的 update-success-stamp;缺失即视为从未成功更新过。
+    let stamp = lists_dir
+        .parent()
+        .map(|dir| dir.join("periodic/update-success-stamp"))
+        .and_then(|path| mtime(&path));
 
     let sources_list = apt_opts
         .iter()
@@ -578,18 +588,114 @@ pub fn lists_stale(apt_opts: &[String]) -> bool {
         .find_map(|opt| opt.strip_prefix("Dir::Etc::sourceparts="))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/apt/sources.list.d"));
-    let sources = std::fs::metadata(&sources_list)
-        .and_then(|m| m.modified())
-        .ok()
+    let sources = mtime(&sources_list)
         .into_iter()
         .chain(newest_mtime(&sources_parts, |name| {
             name.ends_with(".list") || name.ends_with(".sources")
         }))
         .max();
 
-    match (sources, lists) {
-        (_, None) => true,
-        (Some(sources), Some(lists)) => sources > lists,
-        (None, Some(_)) => false,
+    match (has_lists, stamp) {
+        (false, _) | (_, None) => true,
+        (true, Some(stamp)) => sources.is_some_and(|sources| sources > stamp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn fixture(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("fdebi-stale-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lists")).unwrap();
+        std::fs::create_dir_all(root.join("sources.list.d")).unwrap();
+        std::fs::write(root.join("lists/Packages"), b"").unwrap();
+        std::fs::write(
+            root.join("sources.list"),
+            b"deb http://example.invalid stable main\n",
+        )
+        .unwrap();
+        root
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn opts(root: &Path) -> Vec<String> {
+        vec![
+            format!("Dir::State::lists={}", root.join("lists").display()),
+            format!(
+                "Dir::Etc::sourcelist={}",
+                root.join("sources.list").display()
+            ),
+            format!(
+                "Dir::Etc::sourceparts={}",
+                root.join("sources.list.d").display()
+            ),
+        ]
+    }
+
+    #[test]
+    fn success_stamp_after_sources_is_fresh() {
+        let root = fixture("fresh");
+        std::fs::create_dir_all(root.join("periodic")).unwrap();
+        let stamp = root.join("periodic/update-success-stamp");
+        std::fs::write(&stamp, b"").unwrap();
+        set_mtime(&root.join("sources.list"), 100);
+        // 索引文件保留仓库端时间(更旧),不应影响判断
+        set_mtime(&root.join("lists/Packages"), 50);
+        set_mtime(&stamp, 200);
+        assert!(!lists_stale(&opts(&root)));
+    }
+
+    #[test]
+    fn sources_modified_after_success_stamp_is_stale() {
+        let root = fixture("changed");
+        std::fs::create_dir_all(root.join("periodic")).unwrap();
+        let stamp = root.join("periodic/update-success-stamp");
+        std::fs::write(&stamp, b"").unwrap();
+        set_mtime(&root.join("sources.list"), 300);
+        set_mtime(&stamp, 200);
+        assert!(lists_stale(&opts(&root)));
+    }
+
+    #[test]
+    fn missing_lists_is_stale() {
+        let root = fixture("missing");
+        std::fs::remove_dir_all(root.join("lists")).unwrap();
+        std::fs::create_dir_all(root.join("periodic")).unwrap();
+        let stamp = root.join("periodic/update-success-stamp");
+        std::fs::write(&stamp, b"").unwrap();
+        set_mtime(&root.join("sources.list"), 100);
+        set_mtime(&stamp, 200);
+        assert!(lists_stale(&opts(&root)));
+    }
+
+    #[test]
+    fn missing_success_stamp_is_stale() {
+        let root = fixture("no-stamp");
+        set_mtime(&root.join("sources.list"), 100);
+        set_mtime(&root.join("lists/Packages"), 200);
+        assert!(lists_stale(&opts(&root)));
+    }
+
+    #[test]
+    fn no_configured_sources_is_fresh() {
+        let root = fixture("no-sources");
+        std::fs::remove_file(root.join("sources.list")).unwrap();
+        std::fs::create_dir_all(root.join("periodic")).unwrap();
+        let stamp = root.join("periodic/update-success-stamp");
+        std::fs::write(&stamp, b"").unwrap();
+        set_mtime(&stamp, 200);
+        assert!(!lists_stale(&opts(&root)));
     }
 }

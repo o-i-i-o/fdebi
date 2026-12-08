@@ -1,10 +1,9 @@
 name: Release
 
-# CD 发布流程:推送 v* 标签触发
-#   1. 复用 CI 门禁(fmt / clippy / test / po lint / 打包)
-#   2. 校验标签版本与 Cargo.toml 一致,防止发布错版本
-#   3. 直接取 CI 打包产物(不重复构建),生成 SHA256SUMS,
-#      创建 GitHub Release 并上传 .deb 与校验文件
+# CD 发布流程:仅推送 v* 标签触发
+#   1. 先校验标签版本与 Cargo.toml 一致,避免版本错配还白跑构建
+#   2. 复用 ci.yml 门禁(fmt / clippy / test / po lint / 打包)
+#   3. 取 CI 打包产物,生成 SHA256SUMS,创建 GitHub Release
 on:
   push:
     tags: ['v*']
@@ -12,19 +11,15 @@ on:
 permissions:
   contents: read
 
-jobs:
-  ci:
-    name: CI 门禁
-    uses: ./.github/workflows/ci.yml
+# 同一标签重复推送/重跑时串行,不取消已经开始的发布
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
-  publish:
-    name: 发布 GitHub Release
+jobs:
+  validate:
+    name: 校验标签版本
     runs-on: ubuntu-latest
-    needs: ci
-    permissions:
-      contents: write # 创建 Release 并上传产物
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +33,22 @@ jobs:
             exit 1
           fi
 
+  ci:
+    name: CI 门禁
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: 发布 GitHub Release
+    runs-on: ubuntu-latest
+    needs: ci
+    permissions:
+      contents: write # 创建 Release 并上传产物
+      actions: read # 下载 CI 打包产物
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
       - name: 下载 CI 打包产物
         uses: actions/download-artifact@v4
         with:
