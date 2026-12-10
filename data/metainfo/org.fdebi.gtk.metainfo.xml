@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- AppStream 元数据:meson 安装到 share/metainfo/,deb 与 flatpak 共用 -->
+<!-- AppStream 元数据:scripts/build-deb.sh 与 Flatpak 清单安装到 share/metainfo/ -->
 <component type="desktop-application">
   <id>org.fdebi.gtk</id>
   <metadata_license>CC0-1.0</metadata_license>

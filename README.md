@@ -64,20 +64,14 @@ fdebi-core -y --keep a.deb b.deb   # 脚本化批量安装（按依赖排序）
 
 ## 构建与安装
 
-```bash
-cargo build --release
-```
-
-生产构建入口是 meson（编译两个生产二进制、编译翻译，并按标准目录布局安装
-D-Bus / Polkit / desktop / 图标 / AppStream 元数据）：
+生产二进制由 Cargo 构建（`fdebi-core` CLI 仅用于开发测试，不打包）：
 
 ```bash
-meson setup builddir
-meson compile -C builddir
-sudo meson install -C builddir
+cargo build --release -p fdebi-gtk -p fdebi-daemon
 ```
 
-完整 deb 打包（release 构建、编译翻译、组装安装目录并生成 `.deb`）：
+完整 deb 打包（release 构建、编译翻译、按标准目录组装 D-Bus / Polkit /
+desktop / 图标 / AppStream 元数据并生成 `.deb`）：
 
 ```bash
 scripts/build-deb.sh
