@@ -194,6 +194,16 @@ trait Fdebi {
         conf_policy: &str,
     ) -> zbus::Result<u32>;
 
+    /// 带分析确认集合的安装:安装阶段新增的未认证包/conffile 冲突会被拒绝
+    fn install_local_files_confirmed(
+        &self,
+        paths: &[&str],
+        apt_opts: &[&str],
+        conf_policy: &str,
+        confirmed_unauthenticated: &[&str],
+        confirmed_conflicts: &[&str],
+    ) -> zbus::Result<u32>;
+
     /// 取消运行中的事务
     fn cancel(&self, id: u32) -> zbus::Result<bool>;
 
@@ -1720,6 +1730,10 @@ enum TxnRequest {
         /// 已分析为可安装的本地 deb(单文件模式只有一个)
         files: Vec<PathBuf>,
         conf_policy: String,
+        /// 分析快照中用户已确认的未认证包
+        unauthenticated: Vec<String>,
+        /// 分析快照中用户已确认的 conffile 路径
+        conflicts: Vec<String>,
     },
     Remove {
         name: String,
@@ -1920,15 +1934,29 @@ fn run_txn_dialog(
                 .await
                 .map_err(|e| e.to_string())?;
             let id = match &req {
-                TxnRequest::Install { files, conf_policy } => {
+                TxnRequest::Install {
+                    files,
+                    conf_policy,
+                    unauthenticated,
+                    conflicts,
+                } => {
                     let opts: Vec<&str> = apt_opts.iter().map(String::as_str).collect();
                     let paths: Vec<String> = files
                         .iter()
                         .map(|f| f.to_string_lossy().into_owned())
                         .collect();
                     let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    let unauth_refs: Vec<&str> =
+                        unauthenticated.iter().map(String::as_str).collect();
+                    let conflict_refs: Vec<&str> = conflicts.iter().map(String::as_str).collect();
                     proxy
-                        .install_local_files(&path_refs, &opts, conf_policy)
+                        .install_local_files_confirmed(
+                            &path_refs,
+                            &opts,
+                            conf_policy,
+                            &unauth_refs,
+                            &conflict_refs,
+                        )
                         .await
                         .map_err(|e| e.to_string())?
                 }
@@ -2321,14 +2349,19 @@ fn confirm_conffiles(parent: &gtk::Window, conflicts: &[(String, String)]) -> Op
 }
 
 fn on_install_clicked(gui: &Rc<MainWindow>) {
-    // 提权由守护进程侧 Polkit 发起(认证对话框自动弹出),客户端无需 root
-    // 先取走未认证包列表并立即释放借用:confirm 内嵌套迭代主循环,期间
-    // 任何 load_deb/load_files 事件(菜单 Open、拖放、GApplication 转发)
-    // 都会 borrow_mut 同一字段,守卫横跨对话框会触发 BorrowMutError 崩溃;
-    // 批量路径(on_batch_install_clicked)已是先收拢后借用的安全写法
-    let unauthenticated = match gui.changes.borrow().as_ref() {
-        Some(c) if !c.unauthenticated.is_empty() => c.unauthenticated.clone(),
-        _ => Vec::new(),
+    // 提权由守护进程侧 Polkit 发起(认证对话框自动弹出),客户端无需 root。
+    // 在入口一次性快照分析结果(文件/未认证/冲突):confirm 内嵌套迭代主
+    // 循环,期间任何 load_deb/load_files 事件(菜单 Open、拖放、
+    // GApplication 转发)都会改写这些字段。确认框和最终安装请求必须使用
+    // 同一份快照,否则可能"确认 A 文件、安装 B 文件"(A12)。
+    let (file, unauthenticated, conflicts) = {
+        let file = gui.current_file.borrow().clone().unwrap_or_default();
+        let unauthenticated = match gui.changes.borrow().as_ref() {
+            Some(c) if !c.unauthenticated.is_empty() => c.unauthenticated.clone(),
+            _ => Vec::new(),
+        };
+        let conflicts = gui.conffiles.borrow().clone();
+        (file, unauthenticated, conflicts)
     };
     if !unauthenticated.is_empty() {
         // 未认证包安装前确认
@@ -2348,7 +2381,6 @@ fn on_install_clicked(gui: &Rc<MainWindow>) {
         }
     }
     // conffile 预检:本地已修改且新包版本不同的配置,安装前定夺覆盖策略
-    let conflicts = gui.conffiles.borrow().clone();
     let conf_policy = if conflicts.is_empty() {
         String::new()
     } else {
@@ -2357,7 +2389,10 @@ fn on_install_clicked(gui: &Rc<MainWindow>) {
             None => return,
         }
     };
-    let file = gui.current_file.borrow().clone().unwrap_or_default();
+    let confirmed_conflicts = conflicts
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect::<Vec<_>>();
     run_txn_dialog(
         gui,
         &gettext("Installing package file..."),
@@ -2366,6 +2401,8 @@ fn on_install_clicked(gui: &Rc<MainWindow>) {
         TxnRequest::Install {
             files: vec![file],
             conf_policy,
+            unauthenticated,
+            conflicts: confirmed_conflicts,
         },
     );
 }
@@ -2423,33 +2460,66 @@ fn on_batch_install_clicked(gui: &Rc<MainWindow>) {
             None => return,
         }
     };
+    let confirmed_conflicts = conflicts
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect::<Vec<_>>();
     run_txn_dialog(
         gui,
         &gettext("Installing packages..."),
         gettext("Installation complete").to_string(),
         gettext("Failed to install packages").to_string(),
-        TxnRequest::Install { files, conf_policy },
+        TxnRequest::Install {
+            files,
+            conf_policy,
+            unauthenticated,
+            conflicts: confirmed_conflicts,
+        },
     );
 }
 
 fn on_remove_clicked(gui: &Rc<MainWindow>) {
-    let Some(pkgname) = gui
+    // 卸载键与 apt 一致:外部架构包用 name:arch,`Architecture: all` 用裸名。
+    // 只取 Package 会在 amd64 主机上误删/误检同名的原生包(A7)。
+    let Some(pkgkey) = gui
         .current_file
         .borrow()
         .clone()
         .and_then(|f| DebFile::open(&f).ok())
-        .and_then(|d| d.field_trimmed("Package").map(String::from))
-        .filter(|n| !n.is_empty())
+        .and_then(|d| {
+            let name = d.field_trimmed("Package").map(String::from)?;
+            if name.is_empty() {
+                return None;
+            }
+            let arch = d.field_trimmed("Architecture").unwrap_or("all");
+            Some(if arch == "all" {
+                name
+            } else {
+                format!("{name}:{arch}")
+            })
+        })
     else {
         return;
     };
     // 先做反向依赖只读预检(对应 deepin packageReverseDependsList):
-    // dpkg -r 会因反向依赖失败,提前列出受影响包供用户决定;预检失败不阻断
+    // dpkg -r 会因反向依赖失败,提前列出受影响包。预检失败必须显式告警,
+    // 不能当成"没有受影响包"继续卸载(A17)。
     let gui_check = gui.clone();
     glib::spawn_future_local(async move {
-        let affected = check_removal_via_daemon(&gui_check, &pkgname)
-            .await
-            .unwrap_or_default();
+        let affected = match check_removal_via_daemon(&gui_check, &pkgkey).await {
+            Ok(a) => a,
+            Err(e) => {
+                let ui = GtkUi {
+                    parent: gui_check.window.clone().upcast(),
+                };
+                let _ = ui.alert(
+                    AlertKind::Error,
+                    &gettext("Cannot check reverse dependencies"),
+                    Some(&e),
+                );
+                return;
+            }
+        };
         if !affected.is_empty() {
             let list = affected
                 .iter()
@@ -2465,28 +2535,34 @@ fn on_remove_clicked(gui: &Rc<MainWindow>) {
             } else {
                 String::new()
             };
+            // dpkg 会在反向依赖存在时拒绝卸载;不提供无法兑现的 "anyway",
+            // 让文案与执行行为一致(A8)。
             let body = format!(
                 "{}\n\n{list}{more}\n\n{}",
                 tf(
-                    "Removing {0} will break the dependencies of the following installed packages:",
-                    &[&pkgname],
+                    "Cannot remove {0} because the following installed packages depend on it:",
+                    &[&pkgkey],
                 ),
-                gettext("Remove it anyway?"),
+                gettext(
+                    "Remove or replace those packages first, or use apt to resolve the changes."
+                ),
             );
             let ui = GtkUi {
                 parent: gui_check.window.clone().upcast(),
             };
-            match ui.confirm(&gettext("Reverse dependencies will break"), Some(&body)) {
-                Ok(true) => {}
-                _ => return,
-            }
+            let _ = ui.alert(
+                AlertKind::Error,
+                &gettext("Reverse dependencies prevent removal"),
+                Some(&body),
+            );
+            return;
         }
         run_txn_dialog(
             &gui_check,
             &gettext("Removing package..."),
             gettext("Removal complete").to_string(),
             gettext("Failed to remove package").to_string(),
-            TxnRequest::Remove { name: pkgname },
+            TxnRequest::Remove { name: pkgkey },
         );
     });
 }

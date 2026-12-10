@@ -331,13 +331,20 @@ bool solve_depcache(FdebiApt *ctx, pkgDepCache &depcache,
 
 extern "C" {
 
+static thread_local int g_open_busy = 0;
+
 FdebiApt *fdebi_apt_open(void) {
+   g_open_busy = 0;
+   /* The flag is thread_local: callers query it immediately on the same
+    * thread, so concurrent opens cannot race on it. */
    /* try_lock: a second live session on this thread would otherwise deadlock
     * forever in the blocking constructor (std::mutex is not reentrant).
     * Failing fast turns caller bugs into a recoverable open error. */
    std::unique_lock<std::mutex> lock(apt_mutex(), std::try_to_lock);
-   if (!lock.owns_lock())
+   if (!lock.owns_lock()) {
+      g_open_busy = 1;
       return nullptr;
+   }
 
    FdebiApt *ctx = new (std::nothrow) FdebiApt();
    if (ctx == nullptr)
@@ -372,6 +379,8 @@ FdebiApt *fdebi_apt_open(void) {
    ctx->cache.reset(new pkgCacheFile());
    return ctx;
 }
+
+int fdebi_apt_open_was_busy(void) { return g_open_busy ? 1 : 0; }
 
 void fdebi_apt_close(FdebiApt *ctx) { delete ctx; }
 

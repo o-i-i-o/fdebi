@@ -212,7 +212,7 @@ fn analyze_item(apt: &mut Apt, item: &Item) -> Result<Resolution, String> {
     }
 
     let installed_conffiles = apt.conffiles(&key).unwrap_or_default();
-    let conflicts = conffile::conflicts(deb, &installed_conffiles);
+    let conflicts = conffile::conflicts(deb, &installed_conffiles).map_err(|e| e.to_string())?;
     match apt.solve(deb, &[]) {
         Ok(Verdict::Installable(res)) => {
             let install = res
@@ -405,6 +405,41 @@ fn install_phase(
             Vec::new()
         };
 
+        // 依赖 deb 的 conffile 预检:dpkg 的 --force-confold/confnew 是整条
+        // 命令全局生效的,不能把本地包的 keep/replace 决策套到用户没有
+        // 审阅过的依赖配置上(A3)。与守护进程一致:有冲突时中止该包,
+        // 提示先单独升级依赖。
+        let dep_conflicts = match dependency_conffile_conflicts(&apt, &dep_debs) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("    {e}");
+                failures.push(format!("{}: {e}", item.name));
+                continue;
+            }
+        };
+        if !dep_conflicts.is_empty() {
+            let detail = tf(
+                "cannot install automatically: dependency packages need configuration decisions ({0}); upgrade them separately with apt",
+                &[&dep_conflicts.join(", ")],
+            );
+            eprintln!("    {detail}");
+            failures.push(format!("{}: {detail}", item.name));
+            continue;
+        }
+
+        let dep_stamps: Vec<FileStamp> = match dep_debs
+            .iter()
+            .map(|path| FileStamp::capture(path))
+            .collect()
+        {
+            Ok(stamps) => stamps,
+            Err(e) => {
+                eprintln!("    {e}");
+                failures.push(format!("{}: {e}", item.name));
+                continue;
+            }
+        };
+
         // 本地包的 apt 键:外部架构带 :arch(与守护进程同规则)
         let local_key = apt.key_for(deb);
         // debconf 模板检测:本地包或任一依赖携带 templates → 交互式(PTY)
@@ -416,6 +451,7 @@ fn install_phase(
             local: item.path.clone(),
             local_stamp: item.stamp,
             dep_debs,
+            dep_stamps,
             remove: resolution.changes.remove.clone(),
             conf_policy,
             // 依赖标记对齐 apt:新装依赖标 auto,本地包标 manual
@@ -476,6 +512,23 @@ fn install_phase(
         eprintln!("    {f}");
     }
     1
+}
+
+/// 安装前对下载的依赖 deb 做 conffile 预检(A3 CLI 路径)。
+/// 返回 "包名: 路径" 形式的问题描述;调用方对有冲突的包 fail closed。
+fn dependency_conffile_conflicts(
+    apt: &Apt,
+    dep_debs: &[PathBuf],
+) -> Result<Vec<String>, FdebiError> {
+    let mut out = Vec::new();
+    for path in dep_debs {
+        let dep = DebFile::open(path)?;
+        let records = apt.conffiles(&apt.key_for(&dep)).unwrap_or_default();
+        for c in conffile::conflicts(&dep, &records)? {
+            out.push(format!("{}: {}", c.package, c.path));
+        }
+    }
+    Ok(out)
 }
 
 /// 下载全部仓库依赖(逐项回调进度);返回本地归档路径

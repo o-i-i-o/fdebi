@@ -25,6 +25,32 @@ use crate::version::cmp_version;
 /// apt archives downloaded by fdebi ([`Apt::fetch`] creates it on demand;
 /// daemon runs as root).
 pub const CACHE_DIR: &str = "/var/cache/fdebi";
+
+/// 创建并校验下载缓存目录:必须是当前 euid 所有、且组/其他用户不可写。
+/// 否则非 root 用户可替换 root 即将安装的依赖归档(本地提权,A10)。
+fn ensure_cache_dir() -> Result<(), FdebiError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(CACHE_DIR)?;
+    let meta = std::fs::metadata(CACHE_DIR)?;
+    if !meta.is_dir() {
+        return Err(FdebiError::Apt(format!("{CACHE_DIR} is not a directory")));
+    }
+    // SAFETY: geteuid 无副作用,只读取当前进程的有效用户 id
+    let euid = unsafe { libc::geteuid() } as u32;
+    if meta.uid() != euid {
+        return Err(FdebiError::Apt(format!(
+            "{CACHE_DIR} is not owned by the current user"
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(FdebiError::Apt(format!(
+            "{CACHE_DIR} is writable by group or other users"
+        )));
+    }
+    Ok(())
+}
 const CACHE_DIR_APT: &str = "/var/cache/fdebi/";
 const LISTS_DIR: &str = "/var/lib/apt/lists";
 
@@ -37,6 +63,7 @@ type FetchCb = Option<unsafe extern "C" fn(user: *mut c_void, current: u64, tota
 
 unsafe extern "C" {
     fn fdebi_apt_open() -> *mut FdebiApt;
+    fn fdebi_apt_open_was_busy() -> c_int;
     fn fdebi_apt_close(ctx: *mut FdebiApt);
     fn fdebi_apt_set_option(ctx: *mut FdebiApt, key: *const c_char, value: *const c_char) -> c_int;
     fn fdebi_apt_add_volatile(ctx: *mut FdebiApt, path: *const c_char) -> c_int;
@@ -103,6 +130,11 @@ impl Apt {
     pub fn open(apt_opts: &[String]) -> Result<Self, FdebiError> {
         let raw = unsafe { fdebi_apt_open() };
         if raw.is_null() {
+            // 区分“已有会话占用进程级 apt 全局状态”(可重试)与真正的
+            // 初始化失败,避免并发分析时给出误导性的初始化错误(A17)。
+            if unsafe { fdebi_apt_open_was_busy() } != 0 {
+                return Err(FdebiError::Busy);
+            }
             return Err(FdebiError::Apt(gettext(
                 "libapt-pkg could not be initialized",
             )));
@@ -141,6 +173,9 @@ impl Apt {
         // 覆盖 —— 否则同样会造成“展示已装、实际未装”的假象。
         apt.set_option("APT::Install-Recommends", "false")?;
         apt.set_option("APT::Install-Suggests", "false")?;
+        // 调用者不能通过 apt_opts 放宽未认证包策略;真正的安装确认由
+        // daemon 在重新求解后按确认集合复核(A4)。
+        apt.set_option("APT::Get::AllowUnauthenticated", "false")?;
 
         let native = apt.query(fdebi_apt_native_arch);
         if native.is_empty() {
@@ -430,7 +465,7 @@ impl Apt {
         F: FnMut(u64, u64) -> bool,
     {
         self.ensure_built()?;
-        std::fs::create_dir_all(CACHE_DIR)?;
+        ensure_cache_dir()?;
         struct Callback<'a> {
             callback: &'a mut dyn FnMut(u64, u64) -> bool,
         }

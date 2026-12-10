@@ -13,6 +13,8 @@ pub enum FdebiError {
     OpenFailed(PathBuf, String),
     NotADeb(PathBuf),
     MissingControl,
+    /// ar/tar 结构不合法(重复或歧义的 control.tar、debian-binary 版本等)
+    MalformedDeb(String),
     /// control.tar 解压失败:原因
     ControlDecompress(String),
     MissingField(&'static str),
@@ -21,6 +23,8 @@ pub enum FdebiError {
     Subprocess(String, String),
     /// libapt-pkg 层失败(缓存构建/求解/下载/标记):用户可读原因
     Apt(String),
+    /// 已有 apt 会话在使用 libapt-pkg 进程级全局状态(可重试)
+    Busy,
     /// 求解/下载期间文件被替换或删除(TOCTOU):路径
     FileChanged(PathBuf),
     /// 包名不符合 Debian 格式(拒绝选项注入)
@@ -47,6 +51,7 @@ impl fmt::Display for FdebiError {
                 &[&path.display().to_string()],
             ),
             Self::MissingControl => gettext("control file not found in package"),
+            Self::MalformedDeb(reason) => tf("invalid Debian package: {0}", &[reason]),
             Self::ControlDecompress(reason) => {
                 tf("cannot decompress control archive: {0}", &[reason])
             }
@@ -58,6 +63,9 @@ impl fmt::Display for FdebiError {
             }
             // apt 层文案已按用户可读语义组装,原样输出
             Self::Apt(message) => return write!(f, "{message}"),
+            Self::Busy => gettext(
+                "the package system is busy (another operation is using libapt-pkg); try again later",
+            ),
             Self::FileChanged(path) => tf(
                 "package file {0} changed or disappeared before installation",
                 &[&path.display().to_string()],

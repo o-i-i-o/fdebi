@@ -27,6 +27,9 @@ typedef int (*fdebi_fetch_cb)(void *user, unsigned long long current,
                               unsigned long long total);
 
 FdebiApt *fdebi_apt_open(void);
+/* Non-zero when the last fdebi_apt_open() on this thread returned NULL only
+ * because another session holds the process-wide apt mutex (retryable). */
+int fdebi_apt_open_was_busy(void);
 void fdebi_apt_close(FdebiApt *ctx);
 
 int fdebi_apt_set_option(FdebiApt *ctx, const char *key, const char *value);

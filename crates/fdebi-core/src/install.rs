@@ -28,9 +28,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::apt::Apt;
-use crate::batch::{self, LocalMeta, base_name};
+use crate::batch::{self, LocalMeta};
 use crate::debfile::DebFile;
 use crate::error::FdebiError;
 use crate::i18n::{gettext, tf};
@@ -275,6 +276,8 @@ pub struct InstallBatch {
     pub local_stamp: Option<FileStamp>,
     /// 已下载的依赖 deb(download_all 的产物)
     pub dep_debs: Vec<PathBuf>,
+    /// 与 `dep_debs` 一一对应的下载后指纹;dpkg 执行前复核
+    pub dep_stamps: Vec<FileStamp>,
     /// 需先卸载的冲突包(求解器给出的 remove 集)
     pub remove: Vec<String>,
     /// conffile 覆盖策略(GUI 预检决策)
@@ -424,12 +427,13 @@ fn ordered_paths(batch: &InstallBatch) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 从求解器的 install 集筛出"随包依赖":去掉本地包自身(显式安装)
+/// 从求解器的 install 集筛出"随包依赖":去掉本地包自身(显式安装)。
+/// 按完整 apt 键比较:同名的其他架构依赖(如本地 `myapp` 依赖
+/// `myapp:i386`)仍应标为 auto,不能被基名误排除。
 pub fn dependency_names(install: &[String], local: &str) -> Vec<String> {
-    let local_base = base_name(local);
     install
         .iter()
-        .filter(|key| base_name(key) != local_base)
+        .filter(|key| key.as_str() != local)
         .cloned()
         .collect()
 }
@@ -452,10 +456,21 @@ fn mark_installed(progress: &dyn InstallProgress, cancel: &CancelHandle, batch: 
             "Marking dependencies as automatically installed...",
         ));
     }
-    let result = Apt::open(&[]).and_then(|mut apt| {
-        apt.build()
-            .and_then(|_| apt.mark(&batch.auto_mark, &batch.local_package))
-    });
+    // 并发分析可能短暂持有 apt 全局锁:Busy 时重试,避免静默丢失
+    // auto/manual 标记(A5)。真实错误仍按警告上报。
+    let mut result = Err(FdebiError::Busy);
+    for attempt in 0..100 {
+        result = Apt::open(&[]).and_then(|mut apt| {
+            apt.build()
+                .and_then(|_| apt.mark(&batch.auto_mark, &batch.local_package))
+        });
+        if !matches!(result, Err(FdebiError::Busy)) {
+            break;
+        }
+        if attempt < 99 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     if let Err(e) = result
         && !matches!(e, FdebiError::Cancelled)
     {
@@ -517,17 +532,22 @@ pub fn remove(
     Ok(report)
 }
 
-/// dpkg 执行前复核输入文件:本地 deb 指纹未变、依赖 deb 仍存在
+/// dpkg 执行前复核输入文件:本地 deb 与依赖 deb 的指纹都不得变化。
+/// 仅 `exists()` 无法发现依赖归档被替换(A10)。
 fn verify_inputs(batch: &InstallBatch) -> Result<(), FdebiError> {
     if let Some(stamp) = batch.local_stamp
         && !stamp.matches(&batch.local)
     {
         return Err(FdebiError::FileChanged(batch.local.clone()));
     }
-    for deb in &batch.dep_debs {
-        if !deb.exists() {
+    for (deb, stamp) in batch.dep_debs.iter().zip(batch.dep_stamps.iter()) {
+        if !stamp.matches(deb) {
             return Err(FdebiError::FileChanged(deb.clone()));
         }
+    }
+    // 调用方必须为每个依赖提供指纹;缺失说明构造有误,拒绝继续
+    if batch.dep_debs.len() != batch.dep_stamps.len() {
+        return Err(FdebiError::FileChanged(batch.local.clone()));
     }
     Ok(())
 }
@@ -567,9 +587,9 @@ fn run_dpkg(
         .spawn()?;
     // process_group(0) 后 pgid == 子 pid
     cancel.register(child.id());
-    let tail = forward_output(&mut child, progress);
-    // wait 失败也要注销,否则取消句柄会继续向可能已被复用的 pid 投递信号
-    let status = child.wait();
+    // forward_output 内部并发等待子进程,避免维护脚本留下的后台进程
+    // 持有 stdout/stderr 时,读取循环永远等不到 EOF(A14)
+    let (tail, status) = forward_output(&mut child, progress);
     cancel.unregister();
     let status = status?;
     // 子进程已成功退出后收到取消:安装实际已完成,不能当作取消而漏记
@@ -585,10 +605,20 @@ fn run_dpkg(
 /// 输出尾部保留行数(失败归类只需末尾的诊断信息)
 pub(crate) const TAIL_LINES: usize = 200;
 
-/// 合并子进程 stdout/stderr 逐行转发到 progress,返回输出尾部。
-/// 按字节读到换行后 lossy 转换:非 UTF-8 行不会中断读取(否则会丢弃
-/// 后续诊断信息,失败分类拿不到尾部)。
-fn forward_output(child: &mut Child, progress: &dyn InstallProgress) -> Vec<String> {
+/// 子进程退出后继续排空输出的宽限时间:后台进程可能仍持有管道写端。
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// 合并子进程 stdout/stderr 逐行转发到 progress,同时用 `try_wait` 探测
+/// 子进程退出。返回 (输出尾部, 退出状态)。
+///
+/// 不能先等两个 reader 线程 EOF 再 `wait`:维护脚本启动的后台进程若继承了
+/// stdout/stderr,EOF 永远不到,事务会永久挂起(A14)。这里以子进程退出为
+/// 准,再给后台进程一个短暂排空窗口;仍未结束的读线程直接分离(它们只
+/// 持有管道,不会留下僵尸进程)。
+fn forward_output(
+    child: &mut Child,
+    progress: &dyn InstallProgress,
+) -> (Vec<String>, std::io::Result<std::process::ExitStatus>) {
     let (tx, rx) = mpsc::channel::<String>();
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -598,23 +628,65 @@ fn forward_output(child: &mut Child, progress: &dyn InstallProgress) -> Vec<Stri
         }));
     }
     if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
             forward_lines(err, tx);
         }));
     }
-    // 两个 reader 线程都结束后 channel 关闭,循环退出
+    // 主线程不再需要发送端:reader 都结束后 channel 才会关闭
+    drop(tx);
+
     let mut tail = VecDeque::with_capacity(TAIL_LINES);
-    for line in rx {
-        progress.output_line(&line);
-        if tail.len() == TAIL_LINES {
-            tail.pop_front();
+    let mut exit: Option<std::process::ExitStatus> = None;
+    let mut deadline: Option<Instant> = None;
+    let mut readers_done = false;
+    loop {
+        let timeout = match deadline {
+            Some(d) => d
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+            None => Duration::from_millis(100),
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(line) => {
+                progress.output_line(&line);
+                if tail.len() == TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                readers_done = true;
+                break;
+            }
         }
-        tail.push_back(line);
+        if exit.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit = Some(status);
+                    deadline = Some(Instant::now() + DRAIN_GRACE);
+                }
+                Ok(None) => {}
+                Err(e) => return (tail.into(), Err(e)),
+            }
+        }
+        if exit.is_some() && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
     }
-    for t in readers {
-        let _ = t.join();
+    let status = match exit {
+        Some(status) => Ok(status),
+        // 输出管道先关闭但进程仍在运行/尚未被探测到:正常等待退出
+        None => child.wait(),
+    };
+    // 仅在 reader 已结束时 join;仍被后台进程阻塞的线程分离,避免事务挂起
+    if readers_done {
+        for t in readers {
+            let _ = t.join();
+        }
     }
-    tail.into()
+    (tail.into(), status)
 }
 
 /// 从 reader 按字节读到换行,lossy 转换后发送;读取错误时结束该流
@@ -656,12 +728,12 @@ mod tests {
     }
 
     #[test]
-    fn same_name_other_arch_stays_manual() {
-        // 本地包自身的键可能带架构后缀;按基名排除
-        let install = vec!["myapp:i386".to_string(), "libfoo".to_string()];
+    fn same_name_other_arch_stays_auto() {
+        // 只排除与本地包完全相同的 apt 键;同名的其他架构依赖仍标 auto
+        let install = vec!["myapp".to_string(), "myapp:i386".to_string()];
         assert_eq!(
             dependency_names(&install, "myapp"),
-            vec!["libfoo".to_string()]
+            vec!["myapp:i386".to_string()]
         );
     }
 

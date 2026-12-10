@@ -20,6 +20,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
 
 use crate::error::FdebiError;
 use crate::install::{CancelHandle, TAIL_LINES};
@@ -89,7 +90,7 @@ pub fn run(
     // 写线程:InputHandle 的行 → 主端(从端已关闭回显,避免输出区重复输入)
     let (tx, rx) = mpsc::channel::<String>();
     *input.tx.lock().unwrap() = Some(tx);
-    let writer_thread = std::thread::spawn(move || {
+    let _writer_thread = std::thread::spawn(move || {
         while let Ok(line) = rx.recv() {
             if writeln!(writer, "{line}")
                 .and_then(|()| writer.flush())
@@ -106,24 +107,68 @@ pub fn run(
     let reader_thread = std::thread::spawn(move || read_lines(master, line_tx));
 
     let mut tail = VecDeque::with_capacity(TAIL_LINES);
-    for line in line_rx {
-        progress.output_line(&line);
-        if tail.len() == TAIL_LINES {
-            tail.pop_front();
+    let mut exit: Option<std::process::ExitStatus> = None;
+    let mut deadline: Option<Instant> = None;
+    let mut readers_done = false;
+    // 与管道路径同构:以子进程退出为准,不用等从端 EOF(后台进程可能
+    // 一直持有从端,导致读取循环永不结束,A14)。
+    loop {
+        let timeout = match deadline {
+            Some(d) => d
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+            None => Duration::from_millis(100),
+        };
+        match line_rx.recv_timeout(timeout) {
+            Ok(line) => {
+                progress.output_line(&line);
+                if tail.len() == TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                readers_done = true;
+                break;
+            }
         }
-        tail.push_back(line);
+        if exit.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit = Some(status);
+                    deadline = Some(Instant::now() + Duration::from_millis(500));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    cancel.unregister();
+                    *input.tx.lock().unwrap() = None;
+                    progress.input_state(false);
+                    return Err(e.into());
+                }
+            }
+        }
+        if exit.is_some() && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
     }
-    // 读线程结束即从端已关闭(子进程退出);等待并收尾。
-    // wait 失败也要走完收尾,确保前端收到 input_state(false)
-    let status = child.wait();
+    let status = match exit {
+        Some(status) => Ok(status),
+        None => child.wait(),
+    };
     cancel.unregister();
     *input.tx.lock().unwrap() = None; // 之后的 send 返回 false
-    let _ = reader_thread.join();
-    let _ = writer_thread.join();
+    // 仅在读线程已结束时 join;仍被后台进程阻塞的线程分离。写线程同理:
+    // 应答通道关闭后它会自行退出,若被 PTY 写阻塞则分离,避免事务挂起。
+    if readers_done {
+        let _ = reader_thread.join();
+    }
     progress.input_state(false);
     let status = status?;
 
-    if cancel.is_cancelled() {
+    // 子进程已成功退出后收到取消:安装实际已完成,不能当作取消而漏记
+    // (与管道路径 install::run_dpkg 的判定保持一致)
+    if cancel.is_cancelled() && !status.success() {
         return Err(FdebiError::Cancelled);
     }
     Ok((status.code().unwrap_or(-1), tail.into()))

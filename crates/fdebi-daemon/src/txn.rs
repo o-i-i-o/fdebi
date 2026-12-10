@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fdebi_core::apt::{self, Apt, Prior};
 use fdebi_core::batch::{self, LocalMeta};
@@ -34,6 +35,8 @@ use crate::polkit;
 pub const ACTIONS: &str = "org.fdebi";
 
 pub const ANALYZING: &str = "analyzing";
+/// 写事务已入队,等待前一个安装/卸载结束(daemon 内串行化)
+pub const WAITING: &str = "waiting";
 pub const WAITING_AUTH: &str = "waiting-auth";
 pub const DOWNLOADING: &str = "downloading";
 pub const INSTALLING: &str = "installing";
@@ -60,10 +63,23 @@ struct Txn {
 struct Inner {
     next_id: AtomicU32,
     txns: Mutex<HashMap<u32, Arc<Txn>>>,
+    /// 安装/卸载写事务串行化:整个"求解 → 下载 → dpkg → 标记"流程
+    /// 必须在同一临界区内,避免两个事务基于过期快照交错执行(A5)。
+    write_lock: Mutex<()>,
 }
 
 pub struct Manager {
     inner: Inner,
+}
+
+impl Inner {
+    fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        // 前一个事务 panic 会毒化互斥锁;恢复内部值继续串行化,
+        // 不能因为一次 panic 让后续安装永久失败。
+        self.write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl Manager {
@@ -72,6 +88,7 @@ impl Manager {
             inner: Inner {
                 next_id: AtomicU32::new(1),
                 txns: Mutex::new(HashMap::new()),
+                write_lock: Mutex::new(()),
             },
         })
     }
@@ -183,12 +200,23 @@ fn finalize(conn: &zbus::Connection, txn: &Txn, state: &str, detail: &str, id: u
 // 事务启动(D-Bus 方法调用入口)
 // ---------------------------------------------------------------------------
 
+/// 分析阶段由用户确认过的集合。安装阶段重新求解/重新预检后必须复核:
+/// 只允许确认过的未认证包与 conffile 冲突进入 dpkg(A4/A12)。
+#[derive(Default, Clone)]
+pub struct Confirmations {
+    /// 用户确认过的未认证包名(分析结果里的 unauthenticated)
+    pub unauthenticated: Vec<String>,
+    /// 用户确认过的 conffile 路径(分析结果里的 conflicts 路径)
+    pub conflicts: Vec<String>,
+}
+
 /// 一次安装事务的请求参数(收拢为结构体,避免 run_install 参数过长)
 struct InstallRequest {
     /// 本地 deb 路径(可多个;按批内依赖排序后逐包执行)
     paths: Vec<String>,
     apt_opts: Vec<String>,
     conf_policy: ConfPolicy,
+    confirm: Confirmations,
     caller: String,
 }
 
@@ -198,6 +226,7 @@ pub fn start_install(
     paths: Vec<String>,
     apt_opts: Vec<String>,
     conf_policy: String,
+    confirm: Confirmations,
     caller: String,
 ) -> Option<u32> {
     let cancel = Arc::new(CancelHandle::new());
@@ -208,12 +237,34 @@ pub fn start_install(
         paths,
         apt_opts,
         conf_policy: ConfPolicy::from_arg(&conf_policy),
+        confirm,
         caller,
     };
     std::thread::spawn(move || {
         let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
         let Some(txn) = txn else { return };
-        run_install(&conn, &txn, id, &req);
+        // 写事务串行化:排队期间状态可见,取消能在拿到锁后立即生效。
+        *txn.state.lock().unwrap() = (WAITING.to_string(), String::new());
+        emit_event(&conn, id, WAITING);
+        let _write_guard = m.inner.write_guard();
+        if txn.cancel.is_cancelled() {
+            finalize(
+                &conn,
+                &txn,
+                CANCELLED,
+                &gettext("operation cancelled"),
+                id,
+                false,
+            );
+            return;
+        }
+        // panic 兜底:线程 panic 不能让事务永久停在非终态(A13)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_install(&conn, &txn, id, &req);
+        }));
+        if result.is_err() && !is_terminal(&txn.state.lock().unwrap().0) {
+            finalize(&conn, &txn, FAILED, &gettext("internal error"), id, false);
+        }
     });
     Some(id)
 }
@@ -231,7 +282,26 @@ pub fn start_remove(
     std::thread::spawn(move || {
         let txn = m.inner.txns.lock().unwrap().get(&id).cloned();
         let Some(txn) = txn else { return };
-        run_remove(&conn, &txn, id, &name, &caller);
+        *txn.state.lock().unwrap() = (WAITING.to_string(), String::new());
+        emit_event(&conn, id, WAITING);
+        let _write_guard = m.inner.write_guard();
+        if txn.cancel.is_cancelled() {
+            finalize(
+                &conn,
+                &txn,
+                CANCELLED,
+                &gettext("operation cancelled"),
+                id,
+                false,
+            );
+            return;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_remove(&conn, &txn, id, &name, &caller);
+        }));
+        if result.is_err() && !is_terminal(&txn.state.lock().unwrap().0) {
+            finalize(&conn, &txn, FAILED, &gettext("internal error"), id, false);
+        }
     });
     Some(id)
 }
@@ -261,12 +331,34 @@ fn repo_version_of(apt: &Apt, deb: &DebFile) -> String {
     apt.repo_version(&deb_key(apt, deb)).unwrap_or_default()
 }
 
-fn conffile_conflicts_of(apt: &Apt, deb: &DebFile) -> Vec<(String, String)> {
+fn conffile_conflicts_of(apt: &Apt, deb: &DebFile) -> Result<Vec<(String, String)>, FdebiError> {
     let records = apt.conffiles(&deb_key(apt, deb)).unwrap_or_default();
-    conffile::conflicts(deb, &records)
+    Ok(conffile::conflicts(deb, &records)?
         .into_iter()
         .map(|c| (c.package, c.path))
-        .collect()
+        .collect())
+}
+
+/// 安装前对本次下载的依赖 deb 做 conffile 预检。
+///
+/// 分析阶段只检查本地包;依赖升级也可能携带与本地修改冲突的 conffile。
+/// dpkg 的 `--force-confold/confnew` 是整条命令全局生效的,若把本地包的
+/// 决策套到依赖上,会在用户没有确认的情况下覆盖依赖配置;不使用 force 则
+/// 无 tty 下因 EOF 硬失败。daemon 无法在此时弹二次确认,因此 fail closed,
+/// 提示用户先用 apt 单独处理这些依赖(A3)。
+fn dependency_conffile_conflicts(
+    apt: &Apt,
+    dep_debs: &[PathBuf],
+) -> Result<Vec<String>, FdebiError> {
+    let mut out = Vec::new();
+    for path in dep_debs {
+        let dep = DebFile::open(path)?;
+        let records = apt.conffiles(&deb_key(apt, &dep)).unwrap_or_default();
+        for c in conffile::conflicts(&dep, &records)? {
+            out.push(format!("{}: {}", c.package, c.path));
+        }
+    }
+    Ok(out)
 }
 
 /// 求解结论 → D-Bus 分析结果(批量路径直接复用逐包求解的结论)
@@ -279,7 +371,25 @@ fn result_from_verdict(
 ) -> fdebi_core::AnalyzeResult {
     let installed_version = installed_version_of(apt, deb);
     let repo_version = repo_version_of(apt, deb);
-    let conffile_conflicts = conffile_conflicts_of(apt, deb);
+    // 预检失败(解包/读取错误)按不可安装上报:静默跳过会让 dpkg 在
+    // 安装阶段因 conffile 冲突 EOF 硬失败(A16)。
+    let conffile_conflicts = match conffile_conflicts_of(apt, deb) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                false,
+                e.to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                installed_version,
+                repo_version,
+                broken.to_vec(),
+                Vec::new(),
+                apt_stale,
+            );
+        }
+    };
     let broken = broken.to_vec();
     match verdict {
         Verdict::Installable(res) => (
@@ -320,12 +430,29 @@ fn result_from_verdict(
     }
 }
 
-/// 系统异常包快照;查询失败不阻断分析(按无异常处理)。
-/// 每次新建 apt 会话重读 dpkg 状态(旧会话缓存可能是安装前的快照)。
-fn broken_snapshot(apt_opts: &[String]) -> Vec<String> {
-    Apt::open(apt_opts)
-        .and_then(|mut apt| apt.build().and_then(|_| apt.broken()))
-        .unwrap_or_default()
+/// apt 会话是进程级全局状态:并发只读分析与安装求解会短暂占用。
+/// `Busy` 是可重试状态,不能直接当成失败;超过窗口才向上报告(A17)。
+const APT_BUSY_RETRIES: u32 = 300;
+const APT_BUSY_SLEEP: Duration = Duration::from_millis(100);
+
+fn retry_busy<T>(mut op: impl FnMut() -> Result<T, FdebiError>) -> Result<T, FdebiError> {
+    for attempt in 0..APT_BUSY_RETRIES {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(FdebiError::Busy) if attempt + 1 < APT_BUSY_RETRIES => {
+                std::thread::sleep(APT_BUSY_SLEEP);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(FdebiError::Busy)
+}
+
+/// 系统异常包快照。每次新建 apt 会话重读 dpkg 状态(旧会话缓存可能是
+/// 安装前的快照)。apt 忙时短重试后仍失败则显式报错,不能再把“无法查询”
+/// 当成“没有异常包”(A17)。
+fn broken_snapshot(apt_opts: &[String]) -> Result<Vec<String>, FdebiError> {
+    retry_busy(|| Apt::open(apt_opts).and_then(|mut apt| apt.build().and_then(|_| apt.broken())))
 }
 
 /// 单文件分析的结论组装
@@ -343,14 +470,15 @@ fn analyze_deb(
 pub fn analyze(path: &str, apt_opts: &[String]) -> Result<fdebi_core::AnalyzeResult, String> {
     // 只读免授权:先校验并打开文件,再构建 apt 缓存
     let deb = open_item(path)?;
-    let mut apt = Apt::with_debs(apt_opts, &[PathBuf::from(path)]).map_err(|e| e.to_string())?;
+    let mut apt = retry_busy(|| Apt::with_debs(apt_opts, &[PathBuf::from(path)]))
+        .map_err(|e| e.to_string())?;
     let apt_stale = apt::lists_stale(apt_opts);
     analyze_deb(&mut apt, &deb, apt_stale).map_err(|e| e.to_string())
 }
 
 /// 卸载前反向依赖预检:返回 [(受影响包, 依赖组)];只读,无需授权
 pub fn check_removal(name: &str) -> Result<Vec<(String, String)>, String> {
-    let mut apt = Apt::open(&[]).map_err(|e| e.to_string())?;
+    let mut apt = retry_busy(|| Apt::open(&[])).map_err(|e| e.to_string())?;
     apt.build().map_err(|e| e.to_string())?;
     apt.reverse_deps(name).map_err(|e| e.to_string())
 }
@@ -364,7 +492,7 @@ pub fn analyze_batch(
     paths: &[String],
     apt_opts: &[String],
 ) -> Result<Vec<fdebi_core::AnalyzeItem>, String> {
-    let broken = broken_snapshot(apt_opts);
+    let broken = broken_snapshot(apt_opts).map_err(|e| e.to_string())?;
     let apt_stale = apt::lists_stale(apt_opts);
 
     // 先打开全部文件:打开失败逐项报告,不阻塞其余包的批内求解
@@ -374,7 +502,8 @@ pub fn analyze_batch(
         .filter_map(|r| r.as_ref().ok())
         .map(|deb| deb.path().to_path_buf())
         .collect();
-    let mut apt = Apt::with_debs(apt_opts, &opened_paths).map_err(|e| e.to_string())?;
+    let mut apt =
+        retry_busy(|| Apt::with_debs(apt_opts, &opened_paths)).map_err(|e| e.to_string())?;
 
     // 按批内依赖顺序求解;前面已判定可安装的包进入后续包的求解上下文
     let debs: Vec<&DebFile> = opened.iter().filter_map(|r| r.as_ref().ok()).collect();
@@ -457,7 +586,7 @@ pub fn analyze_batch(
                         installed_version_of(&apt, deb),
                         repo_version_of(&apt, deb),
                         broken.clone(),
-                        conffile_conflicts_of(&apt, deb),
+                        conffile_conflicts_of(&apt, deb).unwrap_or_default(),
                         apt_stale,
                     ),
                     _ => (
@@ -469,7 +598,7 @@ pub fn analyze_batch(
                         installed_version_of(&apt, deb),
                         repo_version_of(&apt, deb),
                         broken.clone(),
-                        conffile_conflicts_of(&apt, deb),
+                        conffile_conflicts_of(&apt, deb).unwrap_or_default(),
                         apt_stale,
                     ),
                 };
@@ -551,6 +680,7 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
         paths,
         apt_opts,
         conf_policy,
+        confirm,
         caller,
     } = req;
     let total = paths.len();
@@ -646,7 +776,13 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
     let mut failures: Vec<String> = Vec::new();
     // 安装前健康快照:装后只报告本次事务新增的异常包(避免把用户
     // 本来就存在的未配置包算到 fdebi 头上)
-    let broken_before = broken_snapshot(apt_opts);
+    let broken_before = match broken_snapshot(apt_opts) {
+        Ok(b) => b,
+        Err(e) => {
+            finalize(conn, txn, FAILED, &e.to_string(), id, false);
+            return;
+        }
+    };
 
     for (step, &idx) in order.iter().enumerate() {
         if txn.cancel.is_cancelled() {
@@ -704,13 +840,14 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
         }
 
         // 每包新建 apt 会话:上一包可能改变了已装集合,旧缓存已失效
-        let mut apt = match Apt::with_debs(apt_opts, std::slice::from_ref(&item.path)) {
-            Ok(a) => a,
-            Err(e) => {
-                finalize(conn, txn, FAILED, &e.to_string(), id, false);
-                return;
-            }
-        };
+        let mut apt =
+            match retry_busy(|| Apt::with_debs(apt_opts, std::slice::from_ref(&item.path))) {
+                Ok(a) => a,
+                Err(e) => {
+                    finalize(conn, txn, FAILED, &e.to_string(), id, false);
+                    return;
+                }
+            };
         let resolution = match apt.solve(deb, &[]) {
             Ok(Verdict::Installable(r)) => r,
             Ok(Verdict::Uninstallable(failure)) => {
@@ -725,6 +862,51 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
                 continue;
             }
         };
+
+        // A4:安装阶段重新求解可能得到分析时未展示的未认证包(文件/索引/
+        // apt_opts 变化)。GUI 的确认只覆盖分析快照,这里必须复核。
+        let unconfirmed: Vec<&str> = resolution
+            .changes
+            .unauthenticated
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !confirm.unauthenticated.iter().any(|c| c == p))
+            .collect();
+        if !unconfirmed.is_empty() {
+            let detail = tf(
+                "refusing to install unauthenticated packages that were not confirmed: {0}; re-run the analysis and confirm again",
+                &[&unconfirmed.join(", ")],
+            );
+            emit_package(conn, id, item, "failed", &detail);
+            failures.push(format!("{}: {detail}", item.name));
+            continue;
+        }
+
+        // A12:重新预检本地 conffile 冲突,必须与用户确认过的路径一致。
+        // 分析后文件被替换/新增冲突时 fail closed,避免把旧决策套到新内容。
+        let current_conflicts = match conffile_conflicts_of(&apt, deb) {
+            Ok(c) => c,
+            Err(e) => {
+                let detail = e.to_string();
+                emit_package(conn, id, item, "failed", &detail);
+                failures.push(format!("{}: {detail}", item.name));
+                continue;
+            }
+        };
+        let unconfirmed_conflicts: Vec<&str> = current_conflicts
+            .iter()
+            .map(|(_, path)| path.as_str())
+            .filter(|path| !confirm.conflicts.iter().any(|c| c == path))
+            .collect();
+        if !unconfirmed_conflicts.is_empty() {
+            let detail = tf(
+                "configuration file conflicts changed since analysis: {0}; re-run the analysis and confirm again",
+                &[&unconfirmed_conflicts.join(", ")],
+            );
+            emit_package(conn, id, item, "failed", &detail);
+            failures.push(format!("{}: {detail}", item.name));
+            continue;
+        }
 
         let dep_debs = if !resolution.downloads.is_empty() {
             *txn.state.lock().unwrap() = (DOWNLOADING.to_string(), String::new());
@@ -760,6 +942,43 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
             Vec::new()
         };
 
+        // 记录下载后依赖归档的指纹,dpkg 执行前复核(替换检测,A10)
+        let dep_stamps: Vec<FileStamp> = match dep_debs
+            .iter()
+            .map(|path| FileStamp::capture(path))
+            .collect()
+        {
+            Ok(stamps) => stamps,
+            Err(e) => {
+                let detail = e.to_string();
+                emit_package(conn, id, item, "failed", &detail);
+                failures.push(format!("{}: {detail}", item.name));
+                continue;
+            }
+        };
+
+        // 依赖 deb 的 conffile 预检:分析阶段没有覆盖它们,daemon 也无法
+        // 再弹确认框;有冲突时 fail closed,而不是用本地包的 force 策略
+        // 静默覆盖依赖配置(A3)。
+        match dependency_conffile_conflicts(&apt, &dep_debs) {
+            Ok(conflicts) if conflicts.is_empty() => {}
+            Ok(conflicts) => {
+                let detail = tf(
+                    "cannot install automatically: dependency packages need configuration decisions ({0}); upgrade them separately with apt",
+                    &[&conflicts.join(", ")],
+                );
+                emit_package(conn, id, item, "failed", &detail);
+                failures.push(format!("{}: {detail}", item.name));
+                continue;
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                emit_package(conn, id, item, "failed", &detail);
+                failures.push(format!("{}: {detail}", item.name));
+                continue;
+            }
+        }
+
         // 本地包的 apt 键:外部架构带 :arch(与 extended_states 的键一致)
         let local_key = apt.key_for(deb);
         // debconf 模板检测:本地包或任一依赖携带 templates → 交互式(PTY)
@@ -771,6 +990,7 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
             local: item.path.clone(),
             local_stamp: item.stamp,
             dep_debs,
+            dep_stamps,
             remove: resolution.changes.remove.clone(),
             conf_policy: *conf_policy,
             // 依赖标记对齐 apt:只把本次新装的依赖标为 auto(升级已装包
@@ -827,7 +1047,16 @@ fn run_install(conn: &zbus::Connection, txn: &Arc<Txn>, id: u32, req: &InstallRe
 
     // 4. 装后健康检查:dpkg 退出码为 0 也可能留下未配置的依赖方
     //    (例如 Provides 丢失或 Postinst 依赖未满足)。只报告新增问题。
-    let broken_after = broken_snapshot(apt_opts);
+    let broken_after = match broken_snapshot(apt_opts) {
+        Ok(b) => b,
+        Err(e) => {
+            failures.push(tf(
+                "could not verify the system state after installation: {0}",
+                &[&e.to_string()],
+            ));
+            Vec::new()
+        }
+    };
     let new_broken: Vec<&str> = broken_after
         .iter()
         .filter(|p| !broken_before.contains(p))

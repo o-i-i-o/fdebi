@@ -12,6 +12,7 @@
 static const char fdebi_stub_empty[] = "";
 
 FdebiApt *fdebi_apt_open(void) { return NULL; }
+int fdebi_apt_open_was_busy(void) { return 0; }
 void fdebi_apt_close(FdebiApt *ctx) { (void)ctx; }
 
 int fdebi_apt_set_option(FdebiApt *ctx, const char *key, const char *value) {

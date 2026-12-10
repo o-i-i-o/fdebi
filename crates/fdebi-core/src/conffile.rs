@@ -15,32 +15,66 @@ use std::path::{Component, Path};
 use md5::{Digest, Md5};
 
 use crate::debfile::DebFile;
+use crate::error::FdebiError;
+
+/// 单个 conffile 的读取上限(磁盘与包内一致)。
+const MAX_CONFFILE_BYTES: u64 = 8 * 1024 * 1024;
+/// conffiles 条数上限:control.tar 解压上限内可容纳百万行,免授权分析
+/// 不能按行数放大磁盘读取/解包成本。
+const MAX_CONFFILES: usize = 10_000;
+
+/// 磁盘 conffile 的读取结果。区分「不存在」与「存在但无法安全读取」:
+/// 后者应按保守冲突处理,不能当作无冲突让 dpkg 在安装阶段 EOF 失败。
+enum DiskConffile {
+    Absent,
+    Unreadable,
+    Content(Vec<u8>),
+}
 
 /// 读取磁盘上的 conffile:只接受绝对路径、无 `..`、普通文件;
 /// 拒绝符号链接/FIFO/设备并限制大小,避免免授权分析被拖入
 /// 任意路径读取或 OOM(conffiles 内容来自不可信 deb)。
-fn read_conffile_disk(path: &str) -> Option<Vec<u8>> {
-    const MAX: u64 = 8 * 1024 * 1024;
+fn read_conffile_disk(path: &str) -> DiskConffile {
     let p = Path::new(path);
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
+        return DiskConffile::Absent;
+    }
+    // 先 lstat(不跟随符号链接)区分「不存在」和「存在但不是普通文件」;
+    // 最终读取仍用 O_NOFOLLOW,消除检查后替换的竞态。
+    let lmeta = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DiskConffile::Absent,
+        Err(_) => return DiskConffile::Unreadable,
+    };
+    if !lmeta.is_file() || lmeta.len() > MAX_CONFFILE_BYTES {
+        return DiskConffile::Unreadable;
     }
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(p)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX {
-        return None;
+    {
+        Ok(f) => f,
+        Err(_) => return DiskConffile::Unreadable,
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return DiskConffile::Unreadable,
+    };
+    if !meta.is_file() || meta.len() > MAX_CONFFILE_BYTES {
+        return DiskConffile::Unreadable;
     }
     let mut buf = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX {
-        return None;
+    if file
+        .take(MAX_CONFFILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_CONFFILE_BYTES
+    {
+        return DiskConffile::Unreadable;
     }
-    Some(buf)
+    DiskConffile::Content(buf)
 }
 
 /// 一个需要用户决策的 conffile 冲突
@@ -57,34 +91,85 @@ pub struct ConffileConflict {
 ///
 /// `installed_conffiles` 为已装版本的 Conffiles 记录 `(path, md5)`,
 /// 来自 [`crate::apt::Apt::conffiles`](调用方按 deb 的 apt 键查询)。
-pub fn conflicts(deb: &DebFile, installed_conffiles: &[(String, String)]) -> Vec<ConffileConflict> {
+///
+/// 解包/读取失败返回错误(调用方据此把分析标为失败,而不是静默跳过预检
+/// 让 dpkg 在安装阶段因 conffile EOF 硬失败)。
+pub fn conflicts(
+    deb: &DebFile,
+    installed_conffiles: &[(String, String)],
+) -> Result<Vec<ConffileConflict>, FdebiError> {
     let pkg = deb.field_trimmed("Package").unwrap_or("").to_string();
     if pkg.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    let Ok(shipped) = deb.conffiles() else {
-        return Vec::new();
-    };
+    let shipped = deb.conffiles()?;
+    if shipped.len() > MAX_CONFFILES {
+        return Err(FdebiError::MalformedDeb(format!(
+            "too many conffiles ({})",
+            shipped.len()
+        )));
+    }
+
+    // 先判断磁盘状态:文件不存在时 dpkg 不会因 conffile 冲突提示,无需
+    // 解包该成员;存在但无法安全读取时保守报冲突。只有确实存在且可比较
+    // 的才收集内容。
     let mut out = Vec::new();
+    let mut pending: Vec<(String, String, Vec<u8>)> = Vec::new();
     for path in shipped {
-        let member = path.trim_start_matches('/');
-        let Ok(content) = deb.data_content(member) else {
+        let p = Path::new(&path);
+        if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
             continue;
-        };
-        let disk = read_conffile_disk(&path);
+        }
+        // 免授权分析只读取 /etc 下的配置,或 dpkg status 已登记为该包
+        // conffile 的路径;否则恶意 deb 可把任意 root 可读文件当作
+        // “相等性 oracle”(A16)。非 /etc 的非登记路径极罕见,跳过。
+        let recorded_by_dpkg = installed_conffiles.iter().any(|(p, _)| p == &path);
+        if !path.starts_with("/etc/") && !recorded_by_dpkg {
+            continue;
+        }
+        match read_conffile_disk(&path) {
+            DiskConffile::Absent => {}
+            DiskConffile::Unreadable => out.push(ConffileConflict {
+                package: pkg.clone(),
+                path,
+            }),
+            DiskConffile::Content(disk) => {
+                let member = path.trim_start_matches('/').to_string();
+                pending.push((path, member, disk));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(out);
+    }
+
+    // 一次遍历 data.tar 取回全部成员,避免 O(conffiles) 次全量解包。
+    let names: Vec<String> = pending
+        .iter()
+        .map(|(_, member, _)| member.clone())
+        .collect();
+    let contents = deb.data_contents_capped(&names, MAX_CONFFILE_BYTES as usize)?;
+
+    for (path, member, disk) in pending {
         let recorded = installed_conffiles
             .iter()
             .find(|(p, _)| p == &path)
             .map(|(_, h)| h.as_str());
-        if is_conflict(disk.as_deref(), &content, recorded) {
+        let conflict = match contents.get(&member) {
+            Some(Some(content)) => is_conflict(Some(&disk), content, recorded),
+            // 成员缺失或超过大小上限:无法安全预检。按保守策略报冲突,
+            // 让用户显式决策,而不是让 dpkg 在无 tty 下 EOF 失败。
+            _ => true,
+        };
+        if conflict {
             out.push(ConffileConflict {
                 package: pkg.clone(),
                 path,
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// 单文件冲突判定(纯函数):
@@ -139,10 +224,32 @@ mod tests {
     #[test]
     fn conffile_path_validation_rejects_unsafe_paths() {
         // 相对路径与包含 .. 的路径一律不读取
-        assert!(read_conffile_disk("etc/passwd").is_none());
-        assert!(read_conffile_disk("../../etc/shadow").is_none());
-        // 不存在的绝对路径 → None(不是错误)
-        assert!(read_conffile_disk("/nonexistent/fdebi-conffile-test").is_none());
+        assert!(matches!(
+            read_conffile_disk("etc/passwd"),
+            DiskConffile::Absent
+        ));
+        assert!(matches!(
+            read_conffile_disk("../../etc/shadow"),
+            DiskConffile::Absent
+        ));
+        // 不存在的绝对路径 → Absent(不是错误)
+        assert!(matches!(
+            read_conffile_disk("/nonexistent/fdebi-conffile-test"),
+            DiskConffile::Absent
+        ));
+        // 符号链接存在但不是普通文件 → Unreadable(保守冲突)
+        let dir = std::env::temp_dir().join(format!("fdebi-conffile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("link");
+        std::fs::write(&target, b"x").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_conffile_disk(link.to_str().unwrap()),
+            DiskConffile::Unreadable
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
